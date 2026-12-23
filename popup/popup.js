@@ -23,7 +23,7 @@ const DEFAULT_SETTINGS = {
   voiceReadout: false,
   autoReconnectTab: false,
   screenStrobe: true,
-  autoOpenEmail: false,
+  autoOpenEmail: true,
   autoPopWindow: true,
   connLostAlert: true,
   autoCopyIncident: false,
@@ -395,7 +395,7 @@ function populateFormFromSettings() {
   elements.escalateVolumeCheckbox.checked = settingsState.escalateVolume !== false;
   elements.voiceReadoutCheckbox.checked = Boolean(settingsState.voiceReadout);
   elements.autoPopWindowToggle.checked = settingsState.autoPopWindow !== false;
-  elements.autoOpenEmailToggle.checked = Boolean(settingsState.autoOpenEmail);
+  elements.autoOpenEmailToggle.checked = settingsState.autoOpenEmail !== false;
   elements.autoReconnectCheckbox.checked = Boolean(settingsState.autoReconnectTab);
   elements.connLostAlertToggle.checked = settingsState.connLostAlert !== false;
   elements.autoCopyIncidentToggle.checked = Boolean(settingsState.autoCopyIncident);
