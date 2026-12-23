@@ -8,7 +8,7 @@ const DEFAULT_KEYWORDS = [
 
 const DEFAULT_SETTINGS = {
   enabled: true,
-  awayMode: true,
+  awayMode: false,
   monitoredEmail: '',
   mailProvider: 'auto',
   keywords: DEFAULT_KEYWORDS,
@@ -110,15 +110,22 @@ async function saveSettings(partial) {
 }
 
 function updateAwayModeVisuals() {
-  const isAway = settingsState.awayMode !== false;
+  const isAway = Boolean(settingsState.awayMode);
+  const subEl = document.getElementById('awaySubtitleText');
   if (isAway) {
     elements.awayModeCard.classList.add('away-active');
     elements.awayModeIcon.textContent = '🌙';
-    elements.awayStatusBadge.textContent = 'ON • CONTINUOUS';
+    elements.awayStatusBadge.textContent = 'AWAY • CONTINUOUS';
+    if (subEl) {
+      subEl.textContent = 'Away Mode ON: Loops alarm continuously until you click Acknowledge';
+    }
   } else {
     elements.awayModeCard.classList.remove('away-active');
     elements.awayModeIcon.textContent = '💻';
-    elements.awayStatusBadge.textContent = 'OFF • AT-DESK';
+    elements.awayStatusBadge.textContent = 'NORMAL • 3x ONLY';
+    if (subEl) {
+      subEl.textContent = 'Normal Mode (Away OFF): Triggers alarm sound 3 times only then stops';
+    }
   }
 }
 
@@ -382,7 +389,7 @@ function renderHistory(history) {
 
 function populateFormFromSettings() {
   elements.enabledToggle.checked = settingsState.enabled !== false;
-  elements.awayModeToggle.checked = settingsState.awayMode !== false;
+  elements.awayModeToggle.checked = Boolean(settingsState.awayMode);
 
   elements.screenStrobeToggle.checked = settingsState.screenStrobe !== false;
   elements.escalateVolumeCheckbox.checked = settingsState.escalateVolume !== false;
