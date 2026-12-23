@@ -1,10 +1,11 @@
 {
   "manifest_version": 3,
-  "name": "Vibe Incident Email Alerter",
-  "version": "1.0.0",
-  "description": "Triggers a continuous sound alarm, desktop notification, and in-page alert banner when a Vibe incident email arrives in Outlook or Gmail.",
+  "name": "Vibe Incident Email Alerter (24/7 On-Call & PagerDuty Audio)",
+  "version": "2.0.0",
+  "description": "24/7 Vibe On-Call email monitor for Outlook & Gmail with official PagerDuty audio, custom audio dropzone, Away Mode continuous alarm, and connection-lost alerts.",
   "permissions": [
     "storage",
+    "unlimitedStorage",
     "notifications",
     "offscreen",
     "alarms",
@@ -22,7 +23,7 @@
   },
   "action": {
     "default_popup": "popup/popup.html",
-    "default_title": "Vibe Incident Email Alerter",
+    "default_title": "Vibe On-Call Alerter (24/7)",
     "default_icon": {
       "16": "icons/icon-16.png",
       "48": "icons/icon-48.png",
@@ -50,6 +51,17 @@
         "content/content.css"
       ],
       "run_at": "document_idle"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "audio/*",
+        "icons/*"
+      ],
+      "matches": [
+        "<all_urls>"
+      ]
     }
   ]
 }
