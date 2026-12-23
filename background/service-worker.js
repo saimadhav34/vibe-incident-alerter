@@ -1,4 +1,5 @@
-// Background Service Worker for Vibe Incident Email Alerter v2.1 (Manifest V3 - Chrome & Edge)
+// Background Service Worker for Vibe Incident Email Alerter v2.2 (Manifest V3 - Chrome & Edge)
+// Auto-injects into open mail tabs, guarantees offscreen audio handshake, and triggers on every new matching email.
 
 const DEFAULT_KEYWORDS = [
   'vibe on call',
@@ -14,7 +15,7 @@ const DEFAULT_SETTINGS = {
   keywords: DEFAULT_KEYWORDS,
   matchMode: 'smart',
   senderFilter: '',
-  unreadOnly: true,
+  unreadOnly: false,
   alertOnExistingUnread: true,
   loopSound: true,
   soundType: 'pagerduty',
@@ -44,6 +45,44 @@ const WEBMAIL_URL_PATTERNS = [
   'https://outlook.live.com/*',
   'https://outlook.cloud.microsoft/*'
 ];
+
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+// Automatically inject content.css & content.js into any already-open Outlook/Gmail tabs!
+async function ensureContentScriptsInOpenMailTabs() {
+  try {
+    const tabs = await chrome.tabs.query({ url: WEBMAIL_URL_PATTERNS });
+    for (const tab of tabs) {
+      if (!tab.id) continue;
+      let isAlive = false;
+      try {
+        const res = await chrome.tabs.sendMessage(tab.id, { type: 'PING_VIBE_CONTENT' });
+        if (res && res.ok) isAlive = true;
+      } catch (_e) {
+        isAlive = false;
+      }
+
+      if (!isAlive) {
+        try {
+          await chrome.scripting.insertCSS({
+            target: { tabId: tab.id },
+            files: ['content/content.css']
+          });
+        } catch (_e) {}
+        try {
+          await chrome.scripting.executeScript({
+            target: { tabId: tab.id },
+            files: ['content/content.js']
+          });
+        } catch (_e) {}
+      }
+    }
+  } catch (err) {
+    console.warn('Error ensuring content scripts in open mail tabs:', err);
+  }
+}
 
 async function initializeDefaults() {
   try {
@@ -90,6 +129,7 @@ async function initializeDefaults() {
 
     await chrome.storage.local.set(updates);
     await chrome.alarms.create('vibe-heartbeat-scan', { periodInMinutes: 0.4 });
+    await ensureContentScriptsInOpenMailTabs();
     await check24x7ConnectionHealth(false);
   } catch (err) {
     console.error('Error initializing defaults:', err);
@@ -149,6 +189,7 @@ async function ensureOffscreenDocument() {
 
   const { offscreenLock = 'idle' } = await chrome.storage.session.get('offscreenLock');
   if (offscreenLock === 'creating') {
+    await sleep(150);
     return true;
   }
 
@@ -157,8 +198,9 @@ async function ensureOffscreenDocument() {
     await chrome.offscreen.createDocument({
       url: 'offscreen/offscreen.html',
       reasons: ['AUDIO_PLAYBACK'],
-      justification: 'Play PagerDuty or custom alarm sound continuously when a Vibe On-Call incident email arrives.'
+      justification: 'Play PagerDuty or custom alarm sound when a Vibe On-Call incident email arrives.'
     });
+    await sleep(120);
     return true;
   } catch (err) {
     if (String(err.message).includes('Only a single offscreen')) {
@@ -174,7 +216,7 @@ async function ensureOffscreenDocument() {
 async function startOffscreenAlarm({
   soundType = 'pagerduty',
   volume = 0.9,
-  loop = true,
+  loop = false,
   maxPlays = 3,
   escalateVolume = true,
   voiceReadout = false,
@@ -186,18 +228,28 @@ async function startOffscreenAlarm({
       return false;
     }
     const { customAudioDataUrl = '' } = await chrome.storage.local.get('customAudioDataUrl');
-    await chrome.runtime.sendMessage({
-      type: 'OFFSCREEN_START_AUDIO',
-      soundType,
-      volume,
-      loop,
-      maxPlays,
-      customAudioDataUrl,
-      escalateVolume,
-      voiceReadout,
-      voiceText
-    });
-    return true;
+
+    // Retry up to 4 times in case offscreen.js is still finishing script load
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        const res = await chrome.runtime.sendMessage({
+          type: 'OFFSCREEN_START_AUDIO',
+          soundType,
+          volume,
+          loop,
+          maxPlays,
+          customAudioDataUrl,
+          escalateVolume,
+          voiceReadout,
+          voiceText
+        });
+        if (res && res.ok) {
+          return true;
+        }
+      } catch (_e) {}
+      await sleep(120);
+    }
+    return false;
   } catch (err) {
     console.error('Failed to start offscreen alarm audio:', err);
     return false;
@@ -235,6 +287,8 @@ async function stopOffscreenAlarm() {
 
 async function check24x7ConnectionHealth(notifyOnDisconnect = true) {
   try {
+    await ensureContentScriptsInOpenMailTabs();
+
     const {
       settings = DEFAULT_SETTINGS,
       alarmState = DEFAULT_ALARM_STATE,
@@ -283,7 +337,7 @@ async function check24x7ConnectionHealth(notifyOnDisconnect = true) {
       monitoredEmail: settings.monitoredEmail || '',
       online: isOnline,
       errorReason,
-      lastHeartbeatAt: isConnectedNow ? (connectionHealth.lastHeartbeatAt || Date.now()) : connectionHealth.lastHeartbeatAt,
+      lastHeartbeatAt: isConnectedNow ? Date.now() : connectionHealth.lastHeartbeatAt,
       connectedSince: isConnectedNow ? (connectionHealth.connectedSince || Date.now()) : null
     };
 
@@ -336,18 +390,14 @@ async function triggerIncidentAlarm(payload, senderTab) {
   const {
     settings = DEFAULT_SETTINGS,
     incidentHistory = [],
-    seenEmailIds = [],
     connectionHealth = {}
-  } = await chrome.storage.local.get(['settings', 'incidentHistory', 'seenEmailIds', 'connectionHealth']);
+  } = await chrome.storage.local.get(['settings', 'incidentHistory', 'connectionHealth']);
 
   if (!settings.enabled && !payload.isTest) {
     return { triggered: false, reason: 'disabled' };
   }
 
   const emailId = payload.id || `incident-${Date.now()}`;
-  if (!payload.isTest && seenEmailIds.includes(emailId)) {
-    return { triggered: false, reason: 'already_seen' };
-  }
 
   const incident = {
     id: emailId,
@@ -365,10 +415,6 @@ async function triggerIncidentAlarm(payload, senderTab) {
     isTest: Boolean(payload.isTest)
   };
 
-  const updatedSeenIds = payload.isTest
-    ? seenEmailIds
-    : [emailId, ...seenEmailIds.filter((id) => id !== emailId)].slice(0, 250);
-
   const updatedHistory = [incident, ...incidentHistory].slice(0, 30);
   const newAlarmState = {
     active: true,
@@ -378,8 +424,7 @@ async function triggerIncidentAlarm(payload, senderTab) {
 
   await chrome.storage.local.set({
     alarmState: newAlarmState,
-    incidentHistory: updatedHistory,
-    seenEmailIds: updatedSeenIds
+    incidentHistory: updatedHistory
   });
 
   await syncBadgeWithState(newAlarmState, settings, connectionHealth);
@@ -405,7 +450,7 @@ async function triggerIncidentAlarm(payload, senderTab) {
 
   if (settings.desktopNotification !== false) {
     const notificationId = `vibe-incident::${incident.id}`;
-    const modeTag = settings.awayMode !== false ? ' [AWAY MODE — CONTINUOUS]' : '';
+    const modeTag = isAwayMode ? ' [AWAY MODE — CONTINUOUS]' : '';
     const baseOptions = {
       type: 'basic',
       iconUrl: chrome.runtime.getURL('icons/icon-128.png'),
@@ -536,6 +581,7 @@ function buildMailUrlForAccount(email, providerPref) {
 
 async function connectOrOpenMailbox(email, providerPref) {
   try {
+    await ensureContentScriptsInOpenMailTabs();
     const tabs = await chrome.tabs.query({ url: WEBMAIL_URL_PATTERNS });
     const cleanEmail = (email || '').trim().toLowerCase();
 
@@ -581,6 +627,7 @@ async function connectOrOpenMailbox(email, providerPref) {
 
 async function focusMailTab(tabId, windowId) {
   try {
+    await ensureContentScriptsInOpenMailTabs();
     if (tabId) {
       await chrome.tabs.update(tabId, { active: true });
       if (windowId) {
@@ -594,7 +641,6 @@ async function focusMailTab(tabId, windowId) {
 
     const tabs = await chrome.tabs.query({ url: WEBMAIL_URL_PATTERNS });
     if (tabs.length > 0) {
-      // Find the tab that actually contains the matched keywords and open the email row!
       for (const tab of tabs) {
         try {
           const res = await chrome.tabs.sendMessage(tab.id, { type: 'OPEN_MATCHED_EMAIL' });
@@ -608,7 +654,6 @@ async function focusMailTab(tabId, windowId) {
         } catch (_e) {}
       }
 
-      // Fallback to first open mail tab
       const target = tabs[0];
       await chrome.tabs.update(target.id, { active: true });
       if (target.windowId) {
@@ -645,6 +690,7 @@ chrome.tabs.onUpdated.addListener(async (_tabId, changeInfo, tab) => {
       try {
         await chrome.tabs.update(tab.id, { autoDiscardable: false });
       } catch (_e) {}
+      await ensureContentScriptsInOpenMailTabs();
       await check24x7ConnectionHealth(false);
     }
   }
@@ -886,12 +932,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === 'CLEAR_HISTORY') {
     (async () => {
       try {
-        const clearSeen = Boolean(message.resetSeen);
-        const updates = { incidentHistory: [] };
-        if (clearSeen) {
-          updates.seenEmailIds = [];
-        }
+        const updates = { incidentHistory: [], seenEmailIds: [] };
         await chrome.storage.local.set(updates);
+        const tabs = await chrome.tabs.query({ url: WEBMAIL_URL_PATTERNS });
+        for (const tab of tabs) {
+          if (tab.id) {
+            chrome.tabs.sendMessage(tab.id, { type: 'RESET_SEEN_SIGNATURES' }).catch(() => {});
+          }
+        }
         sendResponse({ ok: true });
       } catch (err) {
         sendResponse({ ok: false, error: err.message });
