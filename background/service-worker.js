@@ -1,5 +1,5 @@
-// Background Service Worker for Vibe Incident Email Alerter (Manifest V3 - Chrome & Edge)
-// Strictly stateless in memory — all state is persisted in chrome.storage.local / chrome.storage.session.
+// Background Service Worker for Vibe Incident Email Alerter v2.0 (Manifest V3 - Chrome & Edge)
+// Features: Official PagerDuty Audio, Custom Audio Dropzone, Away Mode Continuous Loop, 24/7 Connection Watchdog & Auto-Heal.
 
 const DEFAULT_KEYWORDS = [
   'vibe on call',
@@ -9,16 +9,20 @@ const DEFAULT_KEYWORDS = [
 
 const DEFAULT_SETTINGS = {
   enabled: true,
+  awayMode: true,
   monitoredEmail: '',
-  mailProvider: 'auto', // 'auto' | 'outlook' | 'gmail'
+  mailProvider: 'auto', // 'auto' | 'outlook' | 'outlook-live' | 'gmail'
   keywords: DEFAULT_KEYWORDS,
   matchMode: 'smart', // 'smart' | 'all' | 'any'
   senderFilter: '',
   unreadOnly: true,
   alertOnExistingUnread: true,
   loopSound: true,
-  soundType: 'siren', // 'siren' | 'pager' | 'chime' | 'radar'
+  soundType: 'pagerduty', // 'pagerduty' | 'custom' | 'siren' | 'pager' | 'chime' | 'radar'
   volume: 0.9,
+  escalateVolume: true,
+  voiceReadout: false,
+  autoReconnectTab: false,
   desktopNotification: true,
   inPageBanner: true
 };
@@ -43,7 +47,8 @@ async function initializeDefaults() {
       'settings',
       'alarmState',
       'incidentHistory',
-      'seenEmailIds'
+      'seenEmailIds',
+      'connectionHealth'
     ]);
 
     const updates = {};
@@ -51,15 +56,11 @@ async function initializeDefaults() {
       updates.settings = DEFAULT_SETTINGS;
     } else {
       const merged = { ...DEFAULT_SETTINGS, ...stored.settings };
-      // Upgrade legacy default ['vibe', 'incident'] to the exact Vibe On-Call keywords
-      if (
-        Array.isArray(merged.keywords) &&
-        merged.keywords.length === 2 &&
-        merged.keywords[0] === 'vibe' &&
-        merged.keywords[1] === 'incident'
-      ) {
-        merged.keywords = DEFAULT_KEYWORDS;
-        merged.matchMode = 'smart';
+      if (!stored.settings.soundType || stored.settings.soundType === 'siren') {
+        merged.soundType = 'pagerduty';
+      }
+      if (typeof stored.settings.awayMode !== 'boolean') {
+        merged.awayMode = true;
       }
       updates.settings = merged;
     }
@@ -76,16 +77,25 @@ async function initializeDefaults() {
       updates.seenEmailIds = [];
     }
 
-    await chrome.storage.local.set(updates);
-    await syncBadgeWithState(updates.alarmState || stored.alarmState, updates.settings);
+    if (!stored.connectionHealth) {
+      updates.connectionHealth = {
+        connected: false,
+        online: true,
+        errorReason: '',
+        lastHeartbeatAt: null,
+        connectedSince: Date.now()
+      };
+    }
 
-    await chrome.alarms.create('vibe-heartbeat-scan', { periodInMinutes: 0.5 });
+    await chrome.storage.local.set(updates);
+    await chrome.alarms.create('vibe-heartbeat-scan', { periodInMinutes: 0.4 });
+    await check24x7ConnectionHealth(false);
   } catch (err) {
     console.error('Error initializing defaults:', err);
   }
 }
 
-async function syncBadgeWithState(alarmState, settings) {
+async function syncBadgeWithState(alarmState, settings, connectionHealth) {
   try {
     if (alarmState && alarmState.active) {
       await chrome.action.setBadgeText({ text: 'PAGE' });
@@ -97,7 +107,18 @@ async function syncBadgeWithState(alarmState, settings) {
       await chrome.action.setBadgeBackgroundColor({ color: '#6B7280' });
       return;
     }
-    await chrome.action.setBadgeText({ text: '' });
+    if (connectionHealth && connectionHealth.connected === false) {
+      await chrome.action.setBadgeText({ text: 'ERR' });
+      await chrome.action.setBadgeBackgroundColor({ color: '#EF4444' });
+      return;
+    }
+    if (settings && settings.awayMode) {
+      await chrome.action.setBadgeText({ text: 'AWAY' });
+      await chrome.action.setBadgeBackgroundColor({ color: '#8B5CF6' });
+      return;
+    }
+    await chrome.action.setBadgeText({ text: '24/7' });
+    await chrome.action.setBadgeBackgroundColor({ color: '#10B981' });
   } catch (err) {
     console.error('Error updating badge:', err);
   }
@@ -135,7 +156,7 @@ async function ensureOffscreenDocument() {
     await chrome.offscreen.createDocument({
       url: 'offscreen/offscreen.html',
       reasons: ['AUDIO_PLAYBACK'],
-      justification: 'Play continuous alarm sound when a Vibe On-Call incident email arrives until acknowledged.'
+      justification: 'Play PagerDuty or custom alarm sound continuously when a Vibe On-Call incident email arrives.'
     });
     return true;
   } catch (err) {
@@ -149,23 +170,46 @@ async function ensureOffscreenDocument() {
   }
 }
 
-async function startOffscreenAlarm(soundType, volume, loop) {
+async function startOffscreenAlarm({
+  soundType = 'pagerduty',
+  volume = 0.9,
+  loop = true,
+  escalateVolume = true,
+  voiceReadout = false,
+  voiceText = ''
+}) {
   try {
     const ready = await ensureOffscreenDocument();
     if (!ready) {
       return false;
     }
+    const { customAudioDataUrl = '' } = await chrome.storage.local.get('customAudioDataUrl');
     await chrome.runtime.sendMessage({
       type: 'OFFSCREEN_START_AUDIO',
       soundType,
       volume,
-      loop
+      loop,
+      customAudioDataUrl,
+      escalateVolume,
+      voiceReadout,
+      voiceText
     });
     return true;
   } catch (err) {
     console.error('Failed to start offscreen alarm audio:', err);
     return false;
   }
+}
+
+async function playConnectionLostBeep() {
+  try {
+    const ready = await ensureOffscreenDocument();
+    if (!ready) return;
+    await chrome.runtime.sendMessage({
+      type: 'OFFSCREEN_CONNECTION_LOST_BEEP',
+      volume: 0.75
+    });
+  } catch (_err) {}
 }
 
 async function stopOffscreenAlarm() {
@@ -186,12 +230,114 @@ async function stopOffscreenAlarm() {
   }
 }
 
+// 24/7 Connection Watchdog: detects if mail tab is closed, crashed, or offline and shows an immediate Error Popup
+async function check24x7ConnectionHealth(notifyOnDisconnect = true) {
+  try {
+    const {
+      settings = DEFAULT_SETTINGS,
+      alarmState = DEFAULT_ALARM_STATE,
+      connectionHealth = {},
+      detectedAccountEmail = ''
+    } = await chrome.storage.local.get([
+      'settings',
+      'alarmState',
+      'connectionHealth',
+      'detectedAccountEmail'
+    ]);
+
+    const tabs = await chrome.tabs.query({ url: WEBMAIL_URL_PATTERNS });
+    const cleanTarget = (settings.monitoredEmail || '').trim().toLowerCase();
+
+    let matchingTab = null;
+    if (cleanTarget && tabs.length > 0) {
+      matchingTab = tabs.find((t) => {
+        const title = (t.title || '').toLowerCase();
+        const url = (t.url || '').toLowerCase();
+        return title.includes(cleanTarget) || url.includes(encodeURIComponent(cleanTarget));
+      });
+    }
+    if (!matchingTab && tabs.length > 0) {
+      matchingTab = tabs[0];
+    }
+
+    const wasConnected = connectionHealth.connected !== false;
+    const hasTabs = tabs.length > 0;
+    const isOnline = connectionHealth.online !== false;
+    const isConnectedNow = hasTabs && isOnline;
+
+    let errorReason = '';
+    if (!hasTabs) {
+      errorReason = 'No Outlook Web or Gmail tab is open — 24/7 monitoring is interrupted!';
+    } else if (!isOnline) {
+      errorReason = connectionHealth.errorReason || 'Network / Mailbox connection lost!';
+    }
+
+    const nextHealth = {
+      connected: isConnectedNow,
+      openTabCount: tabs.length,
+      activeTabTitle: matchingTab ? matchingTab.title : '',
+      activeTabId: matchingTab ? matchingTab.id : null,
+      detectedAccountEmail: detectedAccountEmail || '',
+      monitoredEmail: settings.monitoredEmail || '',
+      online: isOnline,
+      errorReason,
+      lastHeartbeatAt: isConnectedNow ? (connectionHealth.lastHeartbeatAt || Date.now()) : connectionHealth.lastHeartbeatAt,
+      connectedSince: isConnectedNow ? (connectionHealth.connectedSince || Date.now()) : null
+    };
+
+    await chrome.storage.local.set({ connectionHealth: nextHealth });
+    await syncBadgeWithState(alarmState, settings, nextHealth);
+
+    // If connection was just lost while monitoring is enabled:
+    if (settings.enabled && !isConnectedNow && (wasConnected || notifyOnDisconnect)) {
+      // Auto-heal if user enabled 24/7 Auto-Reconnect and all mail tabs were closed
+      if (!hasTabs && settings.autoReconnectTab) {
+        await connectOrOpenMailbox(settings.monitoredEmail, settings.mailProvider);
+        return nextHealth;
+      }
+
+      // Show high-priority Error Notification Popup + Warning Beep
+      const lastAlerted = connectionHealth.lastDisconnectAlertAt || 0;
+      if (Date.now() - lastAlerted > 25000) {
+        await chrome.storage.local.set({
+          connectionHealth: { ...nextHealth, lastDisconnectAlertAt: Date.now() }
+        });
+        await playConnectionLostBeep();
+        try {
+          await chrome.notifications.create('vibe-connection-lost', {
+            type: 'basic',
+            iconUrl: chrome.runtime.getURL('icons/icon-128.png'),
+            title: '⚠️ 24/7 MAIL CONNECTION LOST!',
+            message: `${errorReason}\nClick below to reconnect your mailbox immediately.`,
+            priority: 2,
+            requireInteraction: true,
+            buttons: [
+              { title: '🔄 Reconnect & Open Mail Now' },
+              { title: 'Dismiss' }
+            ]
+          });
+        } catch (_e) {}
+      }
+    } else if (isConnectedNow) {
+      try {
+        await chrome.notifications.clear('vibe-connection-lost');
+      } catch (_e) {}
+    }
+
+    return nextHealth;
+  } catch (err) {
+    console.warn('Error checking 24/7 connection health:', err);
+    return { connected: false, openTabCount: 0, errorReason: err.message };
+  }
+}
+
 async function triggerIncidentAlarm(payload, senderTab) {
   const {
     settings = DEFAULT_SETTINGS,
     incidentHistory = [],
-    seenEmailIds = []
-  } = await chrome.storage.local.get(['settings', 'incidentHistory', 'seenEmailIds']);
+    seenEmailIds = [],
+    connectionHealth = {}
+  } = await chrome.storage.local.get(['settings', 'incidentHistory', 'seenEmailIds', 'connectionHealth']);
 
   if (!settings.enabled && !payload.isTest) {
     return { triggered: false, reason: 'disabled' };
@@ -234,20 +380,35 @@ async function triggerIncidentAlarm(payload, senderTab) {
     seenEmailIds: updatedSeenIds
   });
 
-  await syncBadgeWithState(newAlarmState, settings);
+  await syncBadgeWithState(newAlarmState, settings, connectionHealth);
 
-  const usedOffscreen = await startOffscreenAlarm(
-    settings.soundType || 'siren',
-    typeof settings.volume === 'number' ? settings.volume : 0.9,
-    settings.loopSound !== false
-  );
+  // In Away Mode, ALWAYS loop continuously until acknowledged!
+  const shouldLoop = settings.awayMode !== false ? true : (settings.loopSound !== false);
+  const voiceText = `Urgent Vibe On Call Page from Cibranium Labs. ${incident.subject}`;
+
+  const usedOffscreen = await startOffscreenAlarm({
+    soundType: settings.soundType || 'pagerduty',
+    volume: typeof settings.volume === 'number' ? settings.volume : 0.9,
+    loop: shouldLoop,
+    escalateVolume: settings.awayMode !== false && settings.escalateVolume !== false,
+    voiceReadout: Boolean(settings.voiceReadout),
+    voiceText
+  });
+
+  // In Away Mode, automatically draw attention to the browser window
+  if (settings.awayMode !== false && incident.windowId) {
+    try {
+      await chrome.windows.update(incident.windowId, { drawAttention: true, focused: true });
+    } catch (_e) {}
+  }
 
   if (settings.desktopNotification !== false) {
     const notificationId = `vibe-incident::${incident.id}`;
+    const modeTag = settings.awayMode !== false ? ' [AWAY MODE — CONTINUOUS]' : '';
     const baseOptions = {
       type: 'basic',
       iconUrl: chrome.runtime.getURL('icons/icon-128.png'),
-      title: `🚨 VIBE ON CALL — YOU ARE BEING PAGED`,
+      title: `🚨 VIBE ON CALL — YOU ARE BEING PAGED${modeTag}`,
       message: `${incident.subject}\nFrom: ${incident.sender} (${incident.provider})`,
       priority: 2,
       requireInteraction: true
@@ -276,10 +437,14 @@ async function acknowledgeActiveAlarm() {
   const {
     settings = DEFAULT_SETTINGS,
     alarmState = DEFAULT_ALARM_STATE,
-    incidentHistory = []
-  } = await chrome.storage.local.get(['settings', 'alarmState', 'incidentHistory']);
+    incidentHistory = [],
+    connectionHealth = {}
+  } = await chrome.storage.local.get(['settings', 'alarmState', 'incidentHistory', 'connectionHealth']);
 
   await stopOffscreenAlarm();
+  try {
+    await chrome.alarms.clear('vibe-snooze-repage');
+  } catch (_e) {}
 
   const updatedHistory = incidentHistory.map((item, idx) => {
     if (idx === 0 || (alarmState.incident && item.id === alarmState.incident.id)) {
@@ -299,7 +464,7 @@ async function acknowledgeActiveAlarm() {
     incidentHistory: updatedHistory
   });
 
-  await syncBadgeWithState(nextAlarmState, settings);
+  await syncBadgeWithState(nextAlarmState, settings, connectionHealth);
 
   try {
     const allNotifications = await chrome.notifications.getAll();
@@ -312,6 +477,25 @@ async function acknowledgeActiveAlarm() {
     console.warn('Could not clear notifications:', err);
   }
 
+  return { ok: true };
+}
+
+async function snoozeActiveAlarm(minutes = 2) {
+  const { alarmState = DEFAULT_ALARM_STATE } = await chrome.storage.local.get('alarmState');
+  const savedIncident = alarmState.incident;
+  await stopOffscreenAlarm();
+
+  if (savedIncident) {
+    await chrome.storage.local.set({
+      snoozedIncident: savedIncident,
+      alarmState: {
+        active: false,
+        incident: null,
+        acknowledgedAt: new Date().toISOString()
+      }
+    });
+    await chrome.alarms.create('vibe-snooze-repage', { delayInMinutes: Math.max(1, Number(minutes) || 2) });
+  }
   return { ok: true };
 }
 
@@ -346,47 +530,6 @@ function buildMailUrlForAccount(email, providerPref) {
     : 'https://outlook.office.com/mail/';
 }
 
-async function getConnectionStatus() {
-  try {
-    const { settings = DEFAULT_SETTINGS, detectedAccountEmail = '' } =
-      await chrome.storage.local.get(['settings', 'detectedAccountEmail']);
-
-    const tabs = await chrome.tabs.query({ url: WEBMAIL_URL_PATTERNS });
-    const cleanTarget = (settings.monitoredEmail || '').trim().toLowerCase();
-
-    let matchingTab = null;
-    if (cleanTarget && tabs.length > 0) {
-      matchingTab = tabs.find((t) => {
-        const title = (t.title || '').toLowerCase();
-        const url = (t.url || '').toLowerCase();
-        return title.includes(cleanTarget) || url.includes(encodeURIComponent(cleanTarget));
-      });
-    }
-    if (!matchingTab && tabs.length > 0) {
-      matchingTab = tabs[0];
-    }
-
-    return {
-      connected: tabs.length > 0,
-      openTabCount: tabs.length,
-      activeTabTitle: matchingTab ? matchingTab.title : '',
-      activeTabId: matchingTab ? matchingTab.id : null,
-      detectedAccountEmail: detectedAccountEmail || '',
-      monitoredEmail: settings.monitoredEmail || ''
-    };
-  } catch (err) {
-    console.warn('Error checking connection status:', err);
-    return {
-      connected: false,
-      openTabCount: 0,
-      activeTabTitle: '',
-      activeTabId: null,
-      detectedAccountEmail: '',
-      monitoredEmail: ''
-    };
-  }
-}
-
 async function connectOrOpenMailbox(email, providerPref) {
   try {
     const tabs = await chrome.tabs.query({ url: WEBMAIL_URL_PATTERNS });
@@ -406,20 +549,25 @@ async function connectOrOpenMailbox(email, providerPref) {
     }
 
     if (targetTab && targetTab.id) {
-      await chrome.tabs.update(targetTab.id, { active: true });
+      await chrome.tabs.update(targetTab.id, { active: true, autoDiscardable: false }).catch(() => {
+        return chrome.tabs.update(targetTab.id, { active: true });
+      });
       if (targetTab.windowId) {
         await chrome.windows.update(targetTab.windowId, { focused: true });
       }
       try {
         await chrome.tabs.sendMessage(targetTab.id, { type: 'TRIGGER_SCAN' });
-      } catch (_e) {
-        // Content script still loading
-      }
+      } catch (_e) {}
+      await check24x7ConnectionHealth(false);
       return { ok: true, action: 'focused', tabId: targetTab.id };
     }
 
     const url = buildMailUrlForAccount(email, providerPref);
     const created = await chrome.tabs.create({ url, active: true });
+    try {
+      await chrome.tabs.update(created.id, { autoDiscardable: false });
+    } catch (_e) {}
+    await check24x7ConnectionHealth(false);
     return { ok: true, action: 'opened', tabId: created.id };
   } catch (err) {
     console.error('Error connecting mailbox:', err);
@@ -452,7 +600,6 @@ async function focusMailTab(tabId, windowId) {
   return { ok: false };
 }
 
-// Top-level synchronous listener registrations
 chrome.runtime.onInstalled.addListener(() => {
   initializeDefaults();
 });
@@ -461,25 +608,49 @@ chrome.runtime.onStartup.addListener(() => {
   initializeDefaults();
 });
 
+// Watch tab closures/updates in real time for 24/7 connection loss detection
+chrome.tabs.onRemoved.addListener(async () => {
+  await check24x7ConnectionHealth(true);
+});
+
+chrome.tabs.onUpdated.addListener(async (_tabId, changeInfo, tab) => {
+  if (changeInfo.status === 'complete' && tab.url) {
+    const isMail =
+      tab.url.includes('mail.google.com') ||
+      tab.url.includes('outlook.office') ||
+      tab.url.includes('outlook.live') ||
+      tab.url.includes('outlook.cloud.microsoft');
+    if (isMail) {
+      try {
+        await chrome.tabs.update(tab.id, { autoDiscardable: false });
+      } catch (_e) {}
+      await check24x7ConnectionHealth(false);
+    }
+  }
+});
+
 chrome.alarms.onAlarm.addListener(async (alarm) => {
+  if (alarm.name === 'vibe-snooze-repage') {
+    const { snoozedIncident } = await chrome.storage.local.get('snoozedIncident');
+    if (snoozedIncident) {
+      await triggerIncidentAlarm({ ...snoozedIncident, isTest: true }, null);
+    }
+    return;
+  }
+
   if (alarm.name !== 'vibe-heartbeat-scan') return;
   try {
-    const { settings = DEFAULT_SETTINGS, alarmState = DEFAULT_ALARM_STATE } =
-      await chrome.storage.local.get(['settings', 'alarmState']);
-
-    await syncBadgeWithState(alarmState, settings);
+    const { settings = DEFAULT_SETTINGS } = await chrome.storage.local.get('settings');
+    await check24x7ConnectionHealth(true);
 
     if (!settings.enabled) return;
 
     const tabs = await chrome.tabs.query({ url: WEBMAIL_URL_PATTERNS });
-
     for (const tab of tabs) {
       if (!tab.id) continue;
       try {
         await chrome.tabs.sendMessage(tab.id, { type: 'TRIGGER_SCAN' });
-      } catch (_err) {
-        // Content script may not be ready yet in that tab
-      }
+      } catch (_err) {}
     }
   } catch (err) {
     console.error('Error in heartbeat scan alarm:', err);
@@ -487,6 +658,13 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
 });
 
 chrome.notifications.onClicked.addListener(async (notificationId) => {
+  if (notificationId === 'vibe-connection-lost') {
+    const { settings = DEFAULT_SETTINGS } = await chrome.storage.local.get('settings');
+    await connectOrOpenMailbox(settings.monitoredEmail, settings.mailProvider);
+    await chrome.notifications.clear('vibe-connection-lost');
+    return;
+  }
+
   if (!notificationId.startsWith('vibe-incident::')) return;
   const { alarmState = DEFAULT_ALARM_STATE } = await chrome.storage.local.get('alarmState');
   const tabId = alarmState.incident ? alarmState.incident.tabId : null;
@@ -496,6 +674,15 @@ chrome.notifications.onClicked.addListener(async (notificationId) => {
 });
 
 chrome.notifications.onButtonClicked.addListener(async (notificationId, buttonIndex) => {
+  if (notificationId === 'vibe-connection-lost') {
+    if (buttonIndex === 0) {
+      const { settings = DEFAULT_SETTINGS } = await chrome.storage.local.get('settings');
+      await connectOrOpenMailbox(settings.monitoredEmail, settings.mailProvider);
+    }
+    await chrome.notifications.clear('vibe-connection-lost');
+    return;
+  }
+
   if (!notificationId.startsWith('vibe-incident::')) return;
   const { alarmState = DEFAULT_ALARM_STATE } = await chrome.storage.local.get('alarmState');
   const tabId = alarmState.incident ? alarmState.incident.tabId : null;
@@ -510,15 +697,45 @@ chrome.notifications.onButtonClicked.addListener(async (notificationId, buttonIn
 chrome.storage.onChanged.addListener(async (changes, areaName) => {
   if (areaName !== 'local') return;
   if (changes.settings || changes.alarmState) {
-    const { settings = DEFAULT_SETTINGS, alarmState = DEFAULT_ALARM_STATE } =
-      await chrome.storage.local.get(['settings', 'alarmState']);
-    await syncBadgeWithState(alarmState, settings);
+    const {
+      settings = DEFAULT_SETTINGS,
+      alarmState = DEFAULT_ALARM_STATE,
+      connectionHealth = {}
+    } = await chrome.storage.local.get(['settings', 'alarmState', 'connectionHealth']);
+    await syncBadgeWithState(alarmState, settings, connectionHealth);
   }
 });
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || typeof message.type !== 'string') {
     return false;
+  }
+
+  if (message.type === 'MAILBOX_HEARTBEAT') {
+    (async () => {
+      try {
+        const hb = message.payload || {};
+        const { connectionHealth = {} } = await chrome.storage.local.get('connectionHealth');
+        const updates = {
+          connectionHealth: {
+            ...connectionHealth,
+            online: hb.online !== false,
+            errorReason: hb.online === false ? (hb.errorReason || 'Network connection lost') : '',
+            lastHeartbeatAt: Date.now(),
+            connectedSince: connectionHealth.connectedSince || Date.now()
+          }
+        };
+        if (hb.detectedEmail) {
+          updates.detectedAccountEmail = hb.detectedEmail;
+        }
+        await chrome.storage.local.set(updates);
+        await check24x7ConnectionHealth(hb.online === false);
+        sendResponse({ ok: true });
+      } catch (err) {
+        sendResponse({ ok: false, error: err.message });
+      }
+    })();
+    return true;
   }
 
   if (message.type === 'INCIDENT_DETECTED') {
@@ -540,7 +757,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const result = await acknowledgeActiveAlarm();
         sendResponse(result);
       } catch (err) {
-        console.error('Error handling ACKNOWLEDGE_ALARM:', err);
+        sendResponse({ ok: false, error: err.message });
+      }
+    })();
+    return true;
+  }
+
+  if (message.type === 'SNOOZE_ALARM') {
+    (async () => {
+      try {
+        const result = await snoozeActiveAlarm(message.minutes || 2);
+        sendResponse(result);
+      } catch (err) {
         sendResponse({ ok: false, error: err.message });
       }
     })();
@@ -549,7 +777,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message.type === 'GET_CONNECTION_STATUS') {
     (async () => {
-      const status = await getConnectionStatus();
+      const status = await check24x7ConnectionHealth(false);
       sendResponse(status);
     })();
     return true;
@@ -566,14 +794,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === 'PREVIEW_SOUND') {
     (async () => {
       try {
-        await startOffscreenAlarm(
-          message.soundType || 'siren',
-          typeof message.volume === 'number' ? message.volume : 0.9,
-          false
-        );
+        await startOffscreenAlarm({
+          soundType: message.soundType || 'pagerduty',
+          volume: typeof message.volume === 'number' ? message.volume : 0.9,
+          loop: false,
+          escalateVolume: false,
+          voiceReadout: false
+        });
         sendResponse({ ok: true });
       } catch (err) {
-        console.error('Error previewing sound:', err);
         sendResponse({ ok: false, error: err.message });
       }
     })();
