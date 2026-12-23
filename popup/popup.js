@@ -1,4 +1,4 @@
-// Popup UI Controller for Vibe On-Call Email Alerter v2.0 (Chrome & Edge)
+// Popup UI Controller for Vibe On-Call Email Alerter v2.1 (Chrome & Edge)
 
 const DEFAULT_KEYWORDS = [
   'vibe on call',
@@ -22,6 +22,11 @@ const DEFAULT_SETTINGS = {
   escalateVolume: true,
   voiceReadout: false,
   autoReconnectTab: false,
+  screenStrobe: true,
+  autoOpenEmail: false,
+  autoPopWindow: true,
+  connLostAlert: true,
+  autoCopyIncident: false,
   desktopNotification: true,
   inPageBanner: true
 };
@@ -30,7 +35,11 @@ let settingsState = { ...DEFAULT_SETTINGS };
 
 const elements = {
   enabledToggle: document.getElementById('enabledToggle'),
+  quickBreakBtn: document.getElementById('quickBreakBtn'),
   livePulsePill: document.getElementById('livePulsePill'),
+  statTotalPages: document.getElementById('statTotalPages'),
+  statAvgAck: document.getElementById('statAvgAck'),
+  statHeartbeat: document.getElementById('statHeartbeat'),
   connectionLostPanel: document.getElementById('connectionLostPanel'),
   connectionLostReason: document.getElementById('connectionLostReason'),
   reconnectNowBtn: document.getElementById('reconnectNowBtn'),
@@ -45,9 +54,17 @@ const elements = {
   awayModeIcon: document.getElementById('awayModeIcon'),
   awayStatusBadge: document.getElementById('awayStatusBadge'),
   awayModeToggle: document.getElementById('awayModeToggle'),
+  activeFeaturesCountBadge: document.getElementById('activeFeaturesCountBadge'),
+  screenStrobeToggle: document.getElementById('screenStrobeToggle'),
   escalateVolumeCheckbox: document.getElementById('escalateVolumeCheckbox'),
   voiceReadoutCheckbox: document.getElementById('voiceReadoutCheckbox'),
+  autoPopWindowToggle: document.getElementById('autoPopWindowToggle'),
+  autoOpenEmailToggle: document.getElementById('autoOpenEmailToggle'),
   autoReconnectCheckbox: document.getElementById('autoReconnectCheckbox'),
+  connLostAlertToggle: document.getElementById('connLostAlertToggle'),
+  autoCopyIncidentToggle: document.getElementById('autoCopyIncidentToggle'),
+  desktopNotifCheckbox: document.getElementById('desktopNotifCheckbox'),
+  inPageBannerCheckbox: document.getElementById('inPageBannerCheckbox'),
   soundTypeSelect: document.getElementById('soundTypeSelect'),
   previewSoundBtn: document.getElementById('previewSoundBtn'),
   stopPreviewBtn: document.getElementById('stopPreviewBtn'),
@@ -74,8 +91,6 @@ const elements = {
   unreadOnlyCheckbox: document.getElementById('unreadOnlyCheckbox'),
   alertExistingCheckbox: document.getElementById('alertExistingCheckbox'),
   loopSoundCheckbox: document.getElementById('loopSoundCheckbox'),
-  desktopNotifCheckbox: document.getElementById('desktopNotifCheckbox'),
-  inPageBannerCheckbox: document.getElementById('inPageBannerCheckbox'),
   simulateIncidentBtn: document.getElementById('simulateIncidentBtn'),
   clearHistoryBtn: document.getElementById('clearHistoryBtn'),
   historyContainer: document.getElementById('historyContainer'),
@@ -87,6 +102,7 @@ async function saveSettings(partial) {
   try {
     await chrome.storage.local.set({ settings: settingsState });
     updateAwayModeVisuals();
+    updateActiveFeaturesCount();
     updateStatusFooter();
   } catch (err) {
     console.error('Failed to save settings:', err);
@@ -98,11 +114,30 @@ function updateAwayModeVisuals() {
   if (isAway) {
     elements.awayModeCard.classList.add('away-active');
     elements.awayModeIcon.textContent = '🌙';
-    elements.awayStatusBadge.textContent = 'CONTINUOUS LOOP';
+    elements.awayStatusBadge.textContent = 'ON • CONTINUOUS';
   } else {
     elements.awayModeCard.classList.remove('away-active');
     elements.awayModeIcon.textContent = '💻';
-    elements.awayStatusBadge.textContent = 'AT-DESK MODE';
+    elements.awayStatusBadge.textContent = 'OFF • AT-DESK';
+  }
+}
+
+function updateActiveFeaturesCount() {
+  const keys = [
+    'screenStrobe',
+    'escalateVolume',
+    'voiceReadout',
+    'autoPopWindow',
+    'autoOpenEmail',
+    'autoReconnectTab',
+    'connLostAlert',
+    'autoCopyIncident',
+    'desktopNotification',
+    'inPageBanner'
+  ];
+  const activeCount = keys.filter(k => Boolean(settingsState[k])).length;
+  if (elements.activeFeaturesCountBadge) {
+    elements.activeFeaturesCountBadge.textContent = `${activeCount}/10 ON`;
   }
 }
 
@@ -115,7 +150,7 @@ function updateStatusFooter() {
   if (settingsState.enabled) {
     elements.statusIndicator.textContent = `🟢 24/7 Watchdog Active${emailInfo}${awayInfo}`;
   } else {
-    elements.statusIndicator.textContent = '⚪ Monitoring paused — toggle switch above to enable';
+    elements.statusIndicator.textContent = '⏸️ Monitoring Paused — toggle master switch above to resume';
   }
 }
 
@@ -138,6 +173,10 @@ async function refreshConnectionStatus() {
       elements.connectionLostPanel.classList.add('hidden');
       elements.livePulsePill.className = 'pulse-pill pulse-ok';
       elements.livePulsePill.textContent = '● 24/7 LIVE';
+      if (elements.statHeartbeat) {
+        elements.statHeartbeat.textContent = '🟢 Live';
+        elements.statHeartbeat.style.color = '#34d399';
+      }
 
       elements.connectionBadge.className = 'conn-badge conn-badge-ok';
       elements.connectionBadge.textContent = `🟢 Connected (${status.openTabCount} tab${status.openTabCount > 1 ? 's' : ''})`;
@@ -146,13 +185,16 @@ async function refreshConnectionStatus() {
         ? `24/7 watching inbox for ${acct}`
         : `24/7 watching: "${(status.activeTabTitle || 'Webmail').slice(0, 36)}"`;
     } else {
-      // Show 24/7 Connection Lost Error Banner
       elements.connectionLostPanel.classList.remove('hidden');
       elements.connectionLostReason.textContent =
         status.errorReason || 'No active Outlook Web or Gmail tab detected. On-call monitoring is interrupted!';
 
       elements.livePulsePill.className = 'pulse-pill pulse-err';
-      elements.livePulsePill.textContent = '⚠️ DISCONNECTED';
+      elements.livePulsePill.textContent = '⚠️ LOST';
+      if (elements.statHeartbeat) {
+        elements.statHeartbeat.textContent = '🔴 Lost';
+        elements.statHeartbeat.style.color = '#f87171';
+      }
 
       elements.connectionBadge.className = 'conn-badge conn-badge-warn';
       elements.connectionBadge.textContent = '🔴 Connection Lost';
@@ -275,7 +317,26 @@ function formatTimeShort(isoString) {
   }
 }
 
+function updateTelemetryFromHistory(history) {
+  const list = Array.isArray(history) ? history : [];
+  if (elements.statTotalPages) {
+    elements.statTotalPages.textContent = String(list.length);
+  }
+  const ackTimes = list
+    .map(i => i.responseTimeSec)
+    .filter(v => typeof v === 'number' && v > 0);
+  if (elements.statAvgAck) {
+    if (ackTimes.length > 0) {
+      const avg = Math.round(ackTimes.reduce((a, b) => a + b, 0) / ackTimes.length);
+      elements.statAvgAck.textContent = `${avg}s`;
+    } else {
+      elements.statAvgAck.textContent = '--';
+    }
+  }
+}
+
 function renderHistory(history) {
+  updateTelemetryFromHistory(history);
   elements.historyContainer.textContent = '';
   if (!Array.isArray(history) || history.length === 0) {
     const empty = document.createElement('div');
@@ -294,7 +355,8 @@ function renderHistory(history) {
 
     const provider = document.createElement('span');
     provider.className = 'history-provider';
-    provider.textContent = `${item.provider || 'Mail'}${item.isTest ? ' • TEST' : ''}`;
+    const ackBadge = item.responseTimeSec ? ` • ACK in ${item.responseTimeSec}s` : '';
+    provider.textContent = `${item.provider || 'Mail'}${item.isTest ? ' • TEST' : ''}${ackBadge}`;
 
     const time = document.createElement('span');
     time.className = 'history-time';
@@ -321,9 +383,17 @@ function renderHistory(history) {
 function populateFormFromSettings() {
   elements.enabledToggle.checked = settingsState.enabled !== false;
   elements.awayModeToggle.checked = settingsState.awayMode !== false;
+
+  elements.screenStrobeToggle.checked = settingsState.screenStrobe !== false;
   elements.escalateVolumeCheckbox.checked = settingsState.escalateVolume !== false;
   elements.voiceReadoutCheckbox.checked = Boolean(settingsState.voiceReadout);
+  elements.autoPopWindowToggle.checked = settingsState.autoPopWindow !== false;
+  elements.autoOpenEmailToggle.checked = Boolean(settingsState.autoOpenEmail);
   elements.autoReconnectCheckbox.checked = Boolean(settingsState.autoReconnectTab);
+  elements.connLostAlertToggle.checked = settingsState.connLostAlert !== false;
+  elements.autoCopyIncidentToggle.checked = Boolean(settingsState.autoCopyIncident);
+  elements.desktopNotifCheckbox.checked = settingsState.desktopNotification !== false;
+  elements.inPageBannerCheckbox.checked = settingsState.inPageBanner !== false;
 
   elements.monitoredEmailInput.value = settingsState.monitoredEmail || '';
   elements.mailProviderSelect.value = settingsState.mailProvider || 'auto';
@@ -338,10 +408,9 @@ function populateFormFromSettings() {
   elements.volumeValueLabel.textContent = `${volPercent}%`;
 
   elements.loopSoundCheckbox.checked = settingsState.loopSound !== false;
-  elements.desktopNotifCheckbox.checked = settingsState.desktopNotification !== false;
-  elements.inPageBannerCheckbox.checked = settingsState.inPageBanner !== false;
 
   updateAwayModeVisuals();
+  updateActiveFeaturesCount();
   renderKeywordChips();
   updateStatusFooter();
 }
@@ -351,8 +420,21 @@ function bindEvents() {
     await saveSettings({ enabled: e.target.checked });
   });
 
+  elements.quickBreakBtn.addEventListener('click', async () => {
+    await chrome.runtime.sendMessage({ type: 'PAUSE_FOR_MINUTES', minutes: 15 });
+    settingsState.enabled = false;
+    elements.enabledToggle.checked = false;
+    elements.quickBreakBtn.textContent = '⏸️ Paused 15m';
+    updateStatusFooter();
+  });
+
   elements.awayModeToggle.addEventListener('change', async (e) => {
     await saveSettings({ awayMode: e.target.checked });
+  });
+
+  // 10 Smart Feature ON / OFF Toggles
+  elements.screenStrobeToggle.addEventListener('change', async (e) => {
+    await saveSettings({ screenStrobe: e.target.checked });
   });
 
   elements.escalateVolumeCheckbox.addEventListener('change', async (e) => {
@@ -363,8 +445,32 @@ function bindEvents() {
     await saveSettings({ voiceReadout: e.target.checked });
   });
 
+  elements.autoPopWindowToggle.addEventListener('change', async (e) => {
+    await saveSettings({ autoPopWindow: e.target.checked });
+  });
+
+  elements.autoOpenEmailToggle.addEventListener('change', async (e) => {
+    await saveSettings({ autoOpenEmail: e.target.checked });
+  });
+
   elements.autoReconnectCheckbox.addEventListener('change', async (e) => {
     await saveSettings({ autoReconnectTab: e.target.checked });
+  });
+
+  elements.connLostAlertToggle.addEventListener('change', async (e) => {
+    await saveSettings({ connLostAlert: e.target.checked });
+  });
+
+  elements.autoCopyIncidentToggle.addEventListener('change', async (e) => {
+    await saveSettings({ autoCopyIncident: e.target.checked });
+  });
+
+  elements.desktopNotifCheckbox.addEventListener('change', async (e) => {
+    await saveSettings({ desktopNotification: e.target.checked });
+  });
+
+  elements.inPageBannerCheckbox.addEventListener('change', async (e) => {
+    await saveSettings({ inPageBanner: e.target.checked });
   });
 
   // Custom Audio Drag & Drop Box Events
@@ -490,14 +596,6 @@ function bindEvents() {
 
   elements.loopSoundCheckbox.addEventListener('change', async (e) => {
     await saveSettings({ loopSound: e.target.checked });
-  });
-
-  elements.desktopNotifCheckbox.addEventListener('change', async (e) => {
-    await saveSettings({ desktopNotification: e.target.checked });
-  });
-
-  elements.inPageBannerCheckbox.addEventListener('change', async (e) => {
-    await saveSettings({ inPageBanner: e.target.checked });
   });
 
   elements.previewSoundBtn.addEventListener('click', async () => {
