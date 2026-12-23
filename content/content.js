@@ -24,7 +24,7 @@ const DEFAULT_SETTINGS = {
   voiceReadout: false,
   autoReconnectTab: false,
   screenStrobe: true,
-  autoOpenEmail: false,
+  autoOpenEmail: true,
   autoPopWindow: true,
   connLostAlert: true,
   autoCopyIncident: false,
@@ -328,17 +328,44 @@ function evaluateEmailMatch(emailData, settings) {
   return { matched: false, matchedKeywords: [] };
 }
 
+function openMatchedEmailRow(element) {
+  if (!element || !document.body.contains(element)) return false;
+  try {
+    element.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    element.classList.add('vibe-incident-matched-row');
+
+    const provider = detectProvider();
+    let clickTarget = element;
+    if (provider === 'Gmail') {
+      clickTarget = element.querySelector('.bog, .y6 span[id], .y6, td.xY') || element;
+    } else {
+      clickTarget =
+        element.querySelector('[role="option"], [data-convid] > div, [tabindex="0"]') || element;
+    }
+
+    const evtInit = { bubbles: true, cancelable: true, view: window };
+    for (const target of [clickTarget, element]) {
+      target.dispatchEvent(new PointerEvent('pointerdown', evtInit));
+      target.dispatchEvent(new MouseEvent('mousedown', evtInit));
+      target.dispatchEvent(new PointerEvent('pointerup', evtInit));
+      target.dispatchEvent(new MouseEvent('mouseup', evtInit));
+      target.click();
+    }
+    return true;
+  } catch (err) {
+    console.warn('Could not auto-open email row:', err);
+    return false;
+  }
+}
+
 async function markElementHighlighted(element) {
   if (!element) return;
   lastMatchedElement = element;
   await new Promise((resolve) => {
     requestAnimationFrame(() => {
       element.classList.add('vibe-incident-matched-row');
-      if (currentSettings.autoOpenEmail) {
-        try {
-          element.scrollIntoView({ behavior: 'smooth', block: 'center' });
-          element.click();
-        } catch (_e) {}
+      if (currentSettings.autoOpenEmail !== false) {
+        openMatchedEmailRow(element);
       }
       resolve();
     });
@@ -614,12 +641,9 @@ function renderInPageBanner(incident) {
     const locateBtn = document.createElement('button');
     locateBtn.type = 'button';
     locateBtn.className = 'vibe-banner-btn vibe-banner-btn-locate';
-    locateBtn.textContent = '🔍 Locate';
+    locateBtn.textContent = '📬 Open Email';
     locateBtn.addEventListener('click', () => {
-      if (lastMatchedElement) {
-        lastMatchedElement.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        lastMatchedElement.classList.add('vibe-incident-matched-row');
-      }
+      openMatchedEmailRow(lastMatchedElement);
     });
     btnGroup.appendChild(locateBtn);
   }
@@ -766,6 +790,31 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     (async () => {
       await scanInboxBatched();
       sendResponse({ ok: true });
+    })();
+    return true;
+  }
+
+  if (message.type === 'OPEN_MATCHED_EMAIL') {
+    (async () => {
+      if (lastMatchedElement && document.body.contains(lastMatchedElement)) {
+        const opened = openMatchedEmailRow(lastMatchedElement);
+        sendResponse({ ok: true, opened });
+        return;
+      }
+      // Scan candidate rows to find any row matching keywords right now
+      const provider = detectProvider();
+      const elements = collectCandidateElements(provider);
+      for (const el of elements) {
+        const emailData = provider === 'Gmail' ? extractGmailRowData(el) : extractOutlookRowData(el);
+        const { matched } = evaluateEmailMatch({ ...emailData, isUnread: true }, currentSettings);
+        if (matched) {
+          lastMatchedElement = el;
+          const opened = openMatchedEmailRow(el);
+          sendResponse({ ok: true, opened });
+          return;
+        }
+      }
+      sendResponse({ ok: false, opened: false });
     })();
     return true;
   }
