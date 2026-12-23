@@ -14,7 +14,7 @@ const DEFAULT_SETTINGS = {
   keywords: DEFAULT_KEYWORDS,
   matchMode: 'smart',
   senderFilter: '',
-  unreadOnly: true,
+  unreadOnly: false,
   alertOnExistingUnread: true,
   loopSound: true,
   soundType: 'pagerduty',
@@ -406,7 +406,7 @@ function populateFormFromSettings() {
   elements.mailProviderSelect.value = settingsState.mailProvider || 'auto';
   elements.matchModeSelect.value = settingsState.matchMode || 'smart';
   elements.senderFilterInput.value = settingsState.senderFilter || '';
-  elements.unreadOnlyCheckbox.checked = settingsState.unreadOnly !== false;
+  elements.unreadOnlyCheckbox.checked = Boolean(settingsState.unreadOnly);
   elements.alertExistingCheckbox.checked = settingsState.alertOnExistingUnread !== false;
   elements.soundTypeSelect.value = settingsState.soundType || 'pagerduty';
 
