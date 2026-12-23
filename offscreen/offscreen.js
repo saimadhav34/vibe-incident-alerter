@@ -1,6 +1,6 @@
-// Offscreen Document for Vibe On-Call Alerter v2.0
-// Supports Official PagerDuty MP3 (audio/notification.mp3), Custom Uploaded Audio DataURLs,
-// Web Audio Synthesizers, Progressive Volume Escalation, Web Speech TTS Readout, and Connection-Lost Alerts.
+// Offscreen Document for Vibe On-Call Alerter v2.2
+// Away Mode ON -> Continuous infinite loop until acknowledged.
+// Normal Mode (Away Mode OFF) -> Triggers sound exactly 3 times then stops.
 
 let audioCtx = null;
 let activeAudioEl = null;
@@ -130,7 +130,6 @@ function playRadarCycle(ctx, volume) {
   }
 }
 
-// Distinct 3-tone descending warning sound when 24/7 mail connection is lost
 async function playConnectionLostTone(volume = 0.8) {
   const ctx = await ensureAudioContextResumed();
   const now = ctx.currentTime;
@@ -228,13 +227,25 @@ function stopAudioPlayback() {
 }
 
 // Play HTML5 Audio file (PagerDuty official audio/notification.mp3 or Custom Uploaded DataURL)
-async function startFileAudioPlayback({ srcUrl, volume, loop, escalateVolume, voiceReadout, voiceText }) {
+// When loop === true -> loops continuously until acknowledged.
+// When loop === false -> plays exactly maxPlays times (e.g., 3 times in Normal Mode, or 1 time for Test) then stops!
+async function startFileAudioPlayback({
+  srcUrl,
+  volume,
+  loop,
+  maxPlays = 3,
+  escalateVolume,
+  voiceReadout,
+  voiceText
+}) {
   const audio = new Audio(srcUrl);
   audio.volume = Math.max(0.05, Math.min(1.0, volume));
   activeAudioEl = audio;
+  let playCount = 0;
 
-  const playOnce = async () => {
+  const playNext = async () => {
     if (!isPlaying || !activeAudioEl) return;
+    playCount++;
     try {
       activeAudioEl.currentTime = 0;
       await activeAudioEl.play();
@@ -245,17 +256,20 @@ async function startFileAudioPlayback({ srcUrl, volume, loop, escalateVolume, vo
     }
   };
 
-  await playOnce();
-
-  if (loop) {
-    // Re-trigger reliably when track ends (with a brief 350ms pause so it rings like a real PagerDuty alert)
-    audio.addEventListener('ended', () => {
-      if (!isPlaying) return;
+  audio.addEventListener('ended', () => {
+    if (!isPlaying) return;
+    // In Away Mode (loop === true), repeat forever.
+    // In Normal Mode (loop === false), repeat until playCount reaches maxPlays (3 times), then stop!
+    if (loop || playCount < maxPlays) {
       setTimeout(() => {
-        if (isPlaying) playOnce();
-      }, 350);
-    });
-  }
+        if (isPlaying) playNext();
+      }, 300);
+    } else {
+      stopAudioPlayback();
+    }
+  });
+
+  await playNext();
 
   if (loop && escalateVolume) {
     escalationTimeoutId = setTimeout(() => {
@@ -281,6 +295,7 @@ async function startAudioPlayback({
   soundType = 'pagerduty',
   volume = 0.9,
   loop = true,
+  maxPlays = 3,
   customAudioDataUrl = '',
   escalateVolume = true,
   voiceReadout = false,
@@ -298,6 +313,7 @@ async function startAudioPlayback({
       srcUrl: pdUrl,
       volume: currentVol,
       loop,
+      maxPlays,
       escalateVolume,
       voiceReadout,
       voiceText
@@ -311,6 +327,7 @@ async function startAudioPlayback({
       srcUrl: customAudioDataUrl,
       volume: currentVol,
       loop,
+      maxPlays,
       escalateVolume,
       voiceReadout,
       voiceText
@@ -320,10 +337,11 @@ async function startAudioPlayback({
 
   // 3. Built-in Web Audio API Synthesizers
   const ctx = await ensureAudioContextResumed();
+  let playCount = 1;
   triggerSingleSynthPattern(ctx, soundType, currentVol);
 
-  if (loop) {
-    if (escalateVolume) {
+  if (loop || maxPlays > 1) {
+    if (loop && escalateVolume) {
       escalationTimeoutId = setTimeout(() => {
         currentVol = 1.0;
       }, 15000);
@@ -332,6 +350,11 @@ async function startAudioPlayback({
     const intervalMs = soundType === 'siren' ? 1100 : 1450;
     loopIntervalId = setInterval(async () => {
       if (!isPlaying) return;
+      if (!loop && playCount >= maxPlays) {
+        stopAudioPlayback();
+        return;
+      }
+      playCount++;
       const activeCtx = await ensureAudioContextResumed();
       triggerSingleSynthPattern(activeCtx, soundType, currentVol);
     }, intervalMs);
@@ -360,7 +383,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         await startAudioPlayback({
           soundType: message.soundType || 'pagerduty',
           volume: typeof message.volume === 'number' ? message.volume : 0.9,
-          loop: message.loop !== false,
+          loop: Boolean(message.loop),
+          maxPlays: typeof message.maxPlays === 'number' ? message.maxPlays : 3,
           customAudioDataUrl: message.customAudioDataUrl || '',
           escalateVolume: message.escalateVolume !== false,
           voiceReadout: Boolean(message.voiceReadout),
