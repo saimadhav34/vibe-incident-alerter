@@ -23,7 +23,7 @@ const DEFAULT_SETTINGS = {
   voiceReadout: false,
   autoReconnectTab: false,
   screenStrobe: true,
-  autoOpenEmail: false,
+  autoOpenEmail: true,
   autoPopWindow: true,
   connLostAlert: true,
   autoCopyIncident: false,
@@ -586,17 +586,35 @@ async function focusMailTab(tabId, windowId) {
       if (windowId) {
         await chrome.windows.update(windowId, { focused: true, drawAttention: true });
       }
-      return { ok: true };
+      try {
+        await chrome.tabs.sendMessage(tabId, { type: 'OPEN_MATCHED_EMAIL' });
+      } catch (_e) {}
+      return { ok: true, tabId };
     }
 
     const tabs = await chrome.tabs.query({ url: WEBMAIL_URL_PATTERNS });
     if (tabs.length > 0) {
+      // Find the tab that actually contains the matched keywords and open the email row!
+      for (const tab of tabs) {
+        try {
+          const res = await chrome.tabs.sendMessage(tab.id, { type: 'OPEN_MATCHED_EMAIL' });
+          if (res && res.opened) {
+            await chrome.tabs.update(tab.id, { active: true });
+            if (tab.windowId) {
+              await chrome.windows.update(tab.windowId, { focused: true, drawAttention: true });
+            }
+            return { ok: true, tabId: tab.id };
+          }
+        } catch (_e) {}
+      }
+
+      // Fallback to first open mail tab
       const target = tabs[0];
       await chrome.tabs.update(target.id, { active: true });
       if (target.windowId) {
         await chrome.windows.update(target.windowId, { focused: true, drawAttention: true });
       }
-      return { ok: true };
+      return { ok: true, tabId: target.id };
     }
   } catch (err) {
     console.warn('Could not focus mail tab:', err);
