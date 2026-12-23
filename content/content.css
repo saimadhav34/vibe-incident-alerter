@@ -20,14 +20,31 @@
   }
 }
 
+@keyframes vibe-screen-strobe {
+  0%, 100% {
+    box-shadow: inset 0 0 0 6px rgba(239, 68, 68, 0.85), inset 0 0 55px rgba(239, 68, 68, 0.35);
+  }
+  50% {
+    box-shadow: inset 0 0 0 10px rgba(168, 85, 247, 0.95), inset 0 0 90px rgba(239, 68, 68, 0.65);
+  }
+}
+
+#vibe-screen-strobe-overlay {
+  position: fixed !important;
+  inset: 0 !important;
+  pointer-events: none !important;
+  z-index: 2147483646 !important;
+  animation: vibe-screen-strobe 0.95s infinite ease-in-out !important;
+}
+
 #vibe-incident-alert-banner {
   position: fixed;
   top: 16px;
   left: 50%;
   transform: translateX(-50%);
   z-index: 2147483647;
-  width: min(680px, calc(100vw - 32px));
-  background: linear-gradient(135deg, #7f1d1d 0%, #991b1b 50%, #b91c1c 100%);
+  width: min(720px, calc(100vw - 32px));
+  background: linear-gradient(135deg, #7f1d1d 0%, #991b1b 50%, #581c87 100%);
   color: #ffffff;
   border-radius: 12px;
   padding: 16px 20px;
