@@ -8,7 +8,7 @@ const DEFAULT_KEYWORDS = [
 
 const DEFAULT_SETTINGS = {
   enabled: true,
-  awayMode: true,
+  awayMode: false,
   monitoredEmail: '',
   mailProvider: 'auto',
   keywords: DEFAULT_KEYWORDS,
@@ -175,6 +175,7 @@ async function startOffscreenAlarm({
   soundType = 'pagerduty',
   volume = 0.9,
   loop = true,
+  maxPlays = 3,
   escalateVolume = true,
   voiceReadout = false,
   voiceText = ''
@@ -190,6 +191,7 @@ async function startOffscreenAlarm({
       soundType,
       volume,
       loop,
+      maxPlays,
       customAudioDataUrl,
       escalateVolume,
       voiceReadout,
@@ -382,14 +384,17 @@ async function triggerIncidentAlarm(payload, senderTab) {
 
   await syncBadgeWithState(newAlarmState, settings, connectionHealth);
 
-  const shouldLoop = settings.awayMode !== false ? true : (settings.loopSound !== false);
+  // Away Mode ON -> loop continuously until acknowledged.
+  // Normal Mode (Away Mode OFF) -> trigger sound ONLY 3 times then stop!
+  const isAwayMode = Boolean(settings.awayMode);
   const voiceText = `Urgent Vibe On Call Page from Cibranium Labs. ${incident.subject}`;
 
   const usedOffscreen = await startOffscreenAlarm({
     soundType: settings.soundType || 'pagerduty',
     volume: typeof settings.volume === 'number' ? settings.volume : 0.9,
-    loop: shouldLoop,
-    escalateVolume: settings.escalateVolume !== false,
+    loop: isAwayMode,
+    maxPlays: isAwayMode ? 0 : 3,
+    escalateVolume: isAwayMode && settings.escalateVolume !== false,
     voiceReadout: Boolean(settings.voiceReadout),
     voiceText
   });
@@ -824,6 +829,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           soundType: message.soundType || 'pagerduty',
           volume: typeof message.volume === 'number' ? message.volume : 0.9,
           loop: false,
+          maxPlays: 1,
           escalateVolume: false,
           voiceReadout: false
         });
