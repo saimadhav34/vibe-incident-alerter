@@ -1,5 +1,4 @@
-// Background Service Worker for Vibe Incident Email Alerter v2.0 (Manifest V3 - Chrome & Edge)
-// Features: Official PagerDuty Audio, Custom Audio Dropzone, Away Mode Continuous Loop, 24/7 Connection Watchdog & Auto-Heal.
+// Background Service Worker for Vibe Incident Email Alerter v2.1 (Manifest V3 - Chrome & Edge)
 
 const DEFAULT_KEYWORDS = [
   'vibe on call',
@@ -11,18 +10,23 @@ const DEFAULT_SETTINGS = {
   enabled: true,
   awayMode: true,
   monitoredEmail: '',
-  mailProvider: 'auto', // 'auto' | 'outlook' | 'outlook-live' | 'gmail'
+  mailProvider: 'auto',
   keywords: DEFAULT_KEYWORDS,
-  matchMode: 'smart', // 'smart' | 'all' | 'any'
+  matchMode: 'smart',
   senderFilter: '',
   unreadOnly: true,
   alertOnExistingUnread: true,
   loopSound: true,
-  soundType: 'pagerduty', // 'pagerduty' | 'custom' | 'siren' | 'pager' | 'chime' | 'radar'
+  soundType: 'pagerduty',
   volume: 0.9,
   escalateVolume: true,
   voiceReadout: false,
   autoReconnectTab: false,
+  screenStrobe: true,
+  autoOpenEmail: false,
+  autoPopWindow: true,
+  connLostAlert: true,
+  autoCopyIncident: false,
   desktopNotification: true,
   inPageBanner: true
 };
@@ -58,9 +62,6 @@ async function initializeDefaults() {
       const merged = { ...DEFAULT_SETTINGS, ...stored.settings };
       if (!stored.settings.soundType || stored.settings.soundType === 'siren') {
         merged.soundType = 'pagerduty';
-      }
-      if (typeof stored.settings.awayMode !== 'boolean') {
-        merged.awayMode = true;
       }
       updates.settings = merged;
     }
@@ -230,7 +231,6 @@ async function stopOffscreenAlarm() {
   }
 }
 
-// 24/7 Connection Watchdog: detects if mail tab is closed, crashed, or offline and shows an immediate Error Popup
 async function check24x7ConnectionHealth(notifyOnDisconnect = true) {
   try {
     const {
@@ -288,35 +288,34 @@ async function check24x7ConnectionHealth(notifyOnDisconnect = true) {
     await chrome.storage.local.set({ connectionHealth: nextHealth });
     await syncBadgeWithState(alarmState, settings, nextHealth);
 
-    // If connection was just lost while monitoring is enabled:
     if (settings.enabled && !isConnectedNow && (wasConnected || notifyOnDisconnect)) {
-      // Auto-heal if user enabled 24/7 Auto-Reconnect and all mail tabs were closed
       if (!hasTabs && settings.autoReconnectTab) {
         await connectOrOpenMailbox(settings.monitoredEmail, settings.mailProvider);
         return nextHealth;
       }
 
-      // Show high-priority Error Notification Popup + Warning Beep
-      const lastAlerted = connectionHealth.lastDisconnectAlertAt || 0;
-      if (Date.now() - lastAlerted > 25000) {
-        await chrome.storage.local.set({
-          connectionHealth: { ...nextHealth, lastDisconnectAlertAt: Date.now() }
-        });
-        await playConnectionLostBeep();
-        try {
-          await chrome.notifications.create('vibe-connection-lost', {
-            type: 'basic',
-            iconUrl: chrome.runtime.getURL('icons/icon-128.png'),
-            title: '⚠️ 24/7 MAIL CONNECTION LOST!',
-            message: `${errorReason}\nClick below to reconnect your mailbox immediately.`,
-            priority: 2,
-            requireInteraction: true,
-            buttons: [
-              { title: '🔄 Reconnect & Open Mail Now' },
-              { title: 'Dismiss' }
-            ]
+      if (settings.connLostAlert !== false) {
+        const lastAlerted = connectionHealth.lastDisconnectAlertAt || 0;
+        if (Date.now() - lastAlerted > 25000) {
+          await chrome.storage.local.set({
+            connectionHealth: { ...nextHealth, lastDisconnectAlertAt: Date.now() }
           });
-        } catch (_e) {}
+          await playConnectionLostBeep();
+          try {
+            await chrome.notifications.create('vibe-connection-lost', {
+              type: 'basic',
+              iconUrl: chrome.runtime.getURL('icons/icon-128.png'),
+              title: '⚠️ 24/7 MAIL CONNECTION LOST!',
+              message: `${errorReason}\nClick below to reconnect your mailbox immediately.`,
+              priority: 2,
+              requireInteraction: true,
+              buttons: [
+                { title: '🔄 Reconnect & Open Mail Now' },
+                { title: 'Dismiss' }
+              ]
+            });
+          } catch (_e) {}
+        }
       }
     } else if (isConnectedNow) {
       try {
@@ -360,6 +359,7 @@ async function triggerIncidentAlarm(payload, senderTab) {
     windowId: senderTab ? senderTab.windowId : null,
     detectedAt: new Date().toISOString(),
     acknowledged: false,
+    responseTimeSec: null,
     isTest: Boolean(payload.isTest)
   };
 
@@ -382,7 +382,6 @@ async function triggerIncidentAlarm(payload, senderTab) {
 
   await syncBadgeWithState(newAlarmState, settings, connectionHealth);
 
-  // In Away Mode, ALWAYS loop continuously until acknowledged!
   const shouldLoop = settings.awayMode !== false ? true : (settings.loopSound !== false);
   const voiceText = `Urgent Vibe On Call Page from Cibranium Labs. ${incident.subject}`;
 
@@ -390,16 +389,13 @@ async function triggerIncidentAlarm(payload, senderTab) {
     soundType: settings.soundType || 'pagerduty',
     volume: typeof settings.volume === 'number' ? settings.volume : 0.9,
     loop: shouldLoop,
-    escalateVolume: settings.awayMode !== false && settings.escalateVolume !== false,
+    escalateVolume: settings.escalateVolume !== false,
     voiceReadout: Boolean(settings.voiceReadout),
     voiceText
   });
 
-  // In Away Mode, automatically draw attention to the browser window
-  if (settings.awayMode !== false && incident.windowId) {
-    try {
-      await chrome.windows.update(incident.windowId, { drawAttention: true, focused: true });
-    } catch (_e) {}
+  if (settings.autoPopWindow !== false) {
+    await focusMailTab(incident.tabId, incident.windowId);
   }
 
   if (settings.desktopNotification !== false) {
@@ -446,9 +442,12 @@ async function acknowledgeActiveAlarm() {
     await chrome.alarms.clear('vibe-snooze-repage');
   } catch (_e) {}
 
+  const ackTimeMs = Date.now();
   const updatedHistory = incidentHistory.map((item, idx) => {
     if (idx === 0 || (alarmState.incident && item.id === alarmState.incident.id)) {
-      return { ...item, acknowledged: true };
+      const detectedMs = item.detectedAt ? new Date(item.detectedAt).getTime() : ackTimeMs;
+      const respSec = Math.max(1, Math.round((ackTimeMs - detectedMs) / 1000));
+      return { ...item, acknowledged: true, responseTimeSec: item.responseTimeSec ?? respSec };
     }
     return item;
   });
@@ -456,7 +455,7 @@ async function acknowledgeActiveAlarm() {
   const nextAlarmState = {
     active: false,
     incident: null,
-    acknowledgedAt: new Date().toISOString()
+    acknowledgedAt: new Date(ackTimeMs).toISOString()
   };
 
   await chrome.storage.local.set({
@@ -580,7 +579,7 @@ async function focusMailTab(tabId, windowId) {
     if (tabId) {
       await chrome.tabs.update(tabId, { active: true });
       if (windowId) {
-        await chrome.windows.update(windowId, { focused: true });
+        await chrome.windows.update(windowId, { focused: true, drawAttention: true });
       }
       return { ok: true };
     }
@@ -590,7 +589,7 @@ async function focusMailTab(tabId, windowId) {
       const target = tabs[0];
       await chrome.tabs.update(target.id, { active: true });
       if (target.windowId) {
-        await chrome.windows.update(target.windowId, { focused: true });
+        await chrome.windows.update(target.windowId, { focused: true, drawAttention: true });
       }
       return { ok: true };
     }
@@ -608,7 +607,6 @@ chrome.runtime.onStartup.addListener(() => {
   initializeDefaults();
 });
 
-// Watch tab closures/updates in real time for 24/7 connection loss detection
 chrome.tabs.onRemoved.addListener(async () => {
   await check24x7ConnectionHealth(true);
 });
@@ -635,6 +633,16 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
     if (snoozedIncident) {
       await triggerIncidentAlarm({ ...snoozedIncident, isTest: true }, null);
     }
+    return;
+  }
+
+  if (alarm.name === 'vibe-resume-monitoring') {
+    const { settings = DEFAULT_SETTINGS } = await chrome.storage.local.get('settings');
+    await chrome.storage.local.set({
+      settings: { ...settings, enabled: true },
+      pauseUntilMs: null
+    });
+    await check24x7ConnectionHealth(false);
     return;
   }
 
@@ -738,13 +746,31 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
+  if (message.type === 'PAUSE_FOR_MINUTES') {
+    (async () => {
+      try {
+        const mins = Math.max(1, Number(message.minutes) || 15);
+        const { settings = DEFAULT_SETTINGS } = await chrome.storage.local.get('settings');
+        const pauseUntilMs = Date.now() + mins * 60 * 1000;
+        await chrome.storage.local.set({
+          settings: { ...settings, enabled: false },
+          pauseUntilMs
+        });
+        await chrome.alarms.create('vibe-resume-monitoring', { delayInMinutes: mins });
+        sendResponse({ ok: true, pauseUntilMs });
+      } catch (err) {
+        sendResponse({ ok: false, error: err.message });
+      }
+    })();
+    return true;
+  }
+
   if (message.type === 'INCIDENT_DETECTED') {
     (async () => {
       try {
         const result = await triggerIncidentAlarm(message.payload || {}, sender.tab || null);
         sendResponse(result);
       } catch (err) {
-        console.error('Error handling INCIDENT_DETECTED:', err);
         sendResponse({ triggered: false, error: err.message });
       }
     })();
