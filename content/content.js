@@ -1,5 +1,5 @@
-// Content Script for Vibe Incident Email Alerter v2.3 (Chrome & Edge)
-// Strictly triggers ONLY when a brand-new matching email arrives in the inbox — never on page open, refresh, or clicking existing emails.
+// Content Script for Vibe Incident Email Alerter v2.4 (Chrome & Edge)
+// Hover-proof, click-proof, refresh-proof: strictly triggers ONLY when a new matching email arrives.
 (() => {
   if (window.__vibeContentScriptLoaded) return;
   window.__vibeContentScriptLoaded = true;
@@ -38,14 +38,19 @@
   let currentSettings = { ...DEFAULT_SETTINGS };
   let currentAlarmState = { active: false, incident: null };
   let isBaselineEstablished = false;
+  let baselineSettleTimer = null;
   let scanInProgress = false;
   let pendingScanTimer = null;
   let lastMatchedElement = null;
   let heartbeatIntervalId = null;
   let pollScanIntervalId = null;
 
-  // Persistent + in-memory set of email keys already present in inbox so opening/refreshing mail NEVER triggers on existing emails
+  // 1. Track live DOM row elements (element -> { wasUnread, key }) so hovering or clicking a row never looks like a new email
+  const trackedDomRows = new WeakMap();
+  // 2. Track stable email keys across page refreshes so opening or refreshing mail never triggers on old emails
   let knownEmailKeys = new Set();
+  // 3. Cooldown map so the same incoming email never double-fires within 12 seconds
+  const recentTriggerTimestamps = new Map();
 
   let fallbackAudioEl = null;
   let fallbackAudioCtx = null;
@@ -138,47 +143,37 @@
     );
   }
 
-  // Compute a stable identity key for an inbox email row that:
-  // 1) Does NOT change when you click/read the email or refresh the page
-  // 2) DOES change when a brand-new email arrives (even with the same subject/body)
+  // Hover-proof & click-proof stable key for an inbox row
   function computeStableEmailKey(provider, row, emailData) {
     if (provider === 'Gmail') {
-      const lastMsgNode = row.querySelector('[data-legacy-last-message-id], [data-message-id], [data-thread-id], [data-legacy-thread-id]');
-      const msgId = lastMsgNode
+      const msgNode = row.querySelector('[data-legacy-last-message-id], [data-message-id], [data-thread-id], [data-legacy-thread-id]');
+      const msgId = msgNode
         ? (
-            lastMsgNode.getAttribute('data-legacy-last-message-id') ||
-            lastMsgNode.getAttribute('data-message-id') ||
-            lastMsgNode.getAttribute('data-thread-id') ||
-            lastMsgNode.getAttribute('data-legacy-thread-id') ||
+            msgNode.getAttribute('data-legacy-last-message-id') ||
+            msgNode.getAttribute('data-message-id') ||
+            msgNode.getAttribute('data-thread-id') ||
+            msgNode.getAttribute('data-legacy-thread-id') ||
             ''
           )
         : (row.id || '');
       const threadCount = (row.querySelector('.lj, .bx0')?.textContent || '1').trim();
-      const timeCell = row.querySelector('td.xW span[title], td.xW');
-      const timeStamp = timeCell
-        ? (timeCell.getAttribute('title') || timeCell.textContent || '').trim()
-        : '';
-      const raw = `gmail|${msgId}|${threadCount}|${timeStamp}|${normalizeForMatch(emailData.subject).slice(0, 80)}`;
-      return raw;
+      return `gmail|${msgId}|${threadCount}|${normalizeForMatch(emailData.subject).slice(0, 80)}`;
     }
 
-    // Outlook Web
+    // Outlook Web: use data-convid (or row id) + normalized sender + subject (never hover-dependent timestamps or Unread prefixes)
     const convNode = row.closest('[data-convid]') || row.querySelector('[data-convid]') || row;
     const convId =
       convNode.getAttribute('data-convid') ||
-      convNode.getAttribute('data-item-index') ||
       convNode.getAttribute('id') ||
       '';
-    const rowText = (row.innerText || row.getAttribute('aria-label') || '').replace(/\s+/g, ' ');
-    const timeMatch = rowText.match(/\b\d{1,2}:\d{2}\s*(?:AM|PM)?\b/i);
-    const timeToken = timeMatch ? timeMatch[0].toLowerCase() : '';
-    const raw = `outlook|${convId}|${timeToken}|${normalizeForMatch(emailData.sender).slice(0, 40)}|${normalizeForMatch(emailData.subject).slice(0, 80)}|${normalizeForMatch(emailData.snippet).slice(0, 60)}`;
-    return raw;
+    const cleanSender = normalizeForMatch(emailData.sender).replace(/^unread\s+/, '').slice(0, 45);
+    const cleanSubject = normalizeForMatch(emailData.subject).replace(/^unread\s+/, '').slice(0, 85);
+    return `outlook|${convId}|${cleanSender}|${cleanSubject}`;
   }
 
   async function persistKnownEmailKeys() {
     try {
-      const arr = Array.from(knownEmailKeys).slice(-300);
+      const arr = Array.from(knownEmailKeys).slice(-400);
       await chrome.storage.local.set({ seenEmailIds: arr });
     } catch (_e) {}
   }
@@ -266,24 +261,26 @@
     };
   }
 
-  // Only inspect inbox list rows (NOT the reading pane body, so clicking/opening old emails never triggers an alarm!)
+  // Collect deduplicated inbox list rows only (never reading pane or nested children)
   function collectInboxRowElements(provider) {
     if (provider === 'Gmail') {
       return Array.from(document.querySelectorAll('tr.zA')).filter(el => !isOwnExtensionElement(el));
     }
 
-    const selector = [
-      'div[data-convid]',
-      '[role="option"][aria-label]',
-      '[role="listitem"][aria-label]',
-      '[role="row"][aria-label]'
-    ].join(', ');
+    // Prefer div[data-convid] if present; otherwise top-level [role="option"][aria-label] / [role="listitem"][aria-label]
+    const convRows = Array.from(document.querySelectorAll('div[data-convid]')).filter(el => !isOwnExtensionElement(el));
+    if (convRows.length > 0) {
+      return convRows;
+    }
 
-    return Array.from(document.querySelectorAll(selector)).filter(el => {
+    const fallbackRows = Array.from(
+      document.querySelectorAll('[role="option"][aria-label], [role="listitem"][aria-label]')
+    ).filter(el => {
       if (isOwnExtensionElement(el)) return false;
       const txt = (el.innerText || el.getAttribute('aria-label') || '').trim();
       return txt.length >= 6;
     });
+    return fallbackRows;
   }
 
   function evaluateEmailMatch(emailData, settings) {
@@ -398,19 +395,40 @@
     }
   }
 
-  // Record all existing emails currently in the inbox as the baseline without triggering any alarm!
+  // Silently record all currently visible inbox rows into trackedDomRows and knownEmailKeys
+  // Wait until inbox rows actually render + 1.5s settle before enabling live new-mail triggers!
   function recordExistingInboxAsBaseline() {
     const provider = detectProvider();
     const rows = collectInboxRowElements(provider);
+    if (rows.length === 0) {
+      return false;
+    }
+
     for (const row of rows) {
       const emailData = provider === 'Gmail' ? extractGmailRowData(row) : extractOutlookRowData(row);
       const key = computeStableEmailKey(provider, row, emailData);
+      trackedDomRows.set(row, { wasUnread: emailData.isUnread, key });
       knownEmailKeys.add(key);
     }
-    if (rows.length > 0) {
-      isBaselineEstablished = true;
-      persistKnownEmailKeys();
+
+    persistKnownEmailKeys();
+
+    if (!isBaselineEstablished && baselineSettleTimer === null) {
+      baselineSettleTimer = setTimeout(() => {
+        // Snapshot one more time after initial render burst settles, then arm live detection!
+        const latestRows = collectInboxRowElements(provider);
+        for (const r of latestRows) {
+          const d = provider === 'Gmail' ? extractGmailRowData(r) : extractOutlookRowData(r);
+          const k = computeStableEmailKey(provider, r, d);
+          trackedDomRows.set(r, { wasUnread: d.isUnread, key: k });
+          knownEmailKeys.add(k);
+        }
+        persistKnownEmailKeys();
+        isBaselineEstablished = true;
+      }, 1500);
     }
+
+    return true;
   }
 
   async function scanInboxBatched() {
@@ -429,40 +447,57 @@
         return;
       }
 
-      // If baseline hasn't been established yet in this tab, silently snapshot all current inbox rows!
+      // Never trigger before initial inbox rows have loaded and settled as baseline!
       if (!isBaselineEstablished) {
         recordExistingInboxAsBaseline();
         return;
       }
 
-      // New emails always arrive at the top of the inbox (check top 5 rows for new arrivals,
-      // while recording any scrolled-in older rows below index 4 into knownEmailKeys silently)
-      for (let idx = 5; idx < allRows.length; idx++) {
+      // Silently record any older rows below the top 3 (e.g. when user scrolls down)
+      for (let idx = 3; idx < allRows.length; idx++) {
         const r = allRows[idx];
         const d = provider === 'Gmail' ? extractGmailRowData(r) : extractOutlookRowData(r);
-        knownEmailKeys.add(computeStableEmailKey(provider, r, d));
+        const k = computeStableEmailKey(provider, r, d);
+        trackedDomRows.set(r, { wasUnread: d.isUnread, key: k });
+        knownEmailKeys.add(k);
       }
 
-      const topRows = allRows.slice(0, 5);
+      // Check ONLY the top 3 inbox slots where newly arriving emails land!
+      const topRows = allRows.slice(0, 3);
       for (let i = 0; i < topRows.length; i++) {
         const el = topRows[i];
         const emailData = provider === 'Gmail' ? extractGmailRowData(el) : extractOutlookRowData(el);
         if (!emailData.subject && !emailData.fullText.trim()) continue;
 
         const key = computeStableEmailKey(provider, el, emailData);
+        const prevTracked = trackedDomRows.get(el);
 
-        // If this email was already in the inbox, skip it!
-        if (knownEmailKeys.has(key)) {
+        // Update tracked DOM state for this element
+        trackedDomRows.set(el, { wasUnread: emailData.isUnread, key });
+
+        // Case 1: This exact DOM element was already in the inbox and did NOT just become unread
+        if (prevTracked && prevTracked.key === key && !(emailData.isUnread && !prevTracked.wasUnread)) {
           continue;
         }
 
-        // Mark this new row as seen immediately so it only triggers ONCE when it arrives
+        // Case 2: This email's stable key was already in knownEmailKeys and it didn't transition Read -> Unread
+        if (knownEmailKeys.has(key) && !(prevTracked && emailData.isUnread && !prevTracked.wasUnread)) {
+          continue;
+        }
+
+        // Case 3: Newly arriving email must be Unread (or at slot 0 if just delivered)
+        if (!emailData.isUnread && i > 0) {
+          knownEmailKeys.add(key);
+          continue;
+        }
+
+        // Record key immediately so it only triggers ONCE
         knownEmailKeys.add(key);
         await persistKnownEmailKeys();
 
-        // Only trigger if the newly arrived top email matches the configured keywords
-        // (and if unreadOnly is enabled, is unread or at the very top slot index 0)
-        if (currentSettings.unreadOnly && !emailData.isUnread && i > 0) {
+        // Cooldown check (prevent double-trigger if DOM re-renders the new row 200ms later)
+        const lastTrig = recentTriggerTimestamps.get(key) || 0;
+        if (Date.now() - lastTrig < 12000) {
           continue;
         }
 
@@ -471,7 +506,9 @@
           continue;
         }
 
+        recentTriggerTimestamps.set(key, Date.now());
         const uniqueIncidentId = `vibe-${Date.now()}`;
+
         await markElementHighlighted(emailData.element);
 
         if (currentSettings.autoCopyIncident) {
@@ -513,7 +550,6 @@
           );
         }
 
-        // Trigger once per scan batch
         break;
       }
     } catch (err) {
@@ -736,13 +772,9 @@
         knownEmailKeys = new Set(stored.seenEmailIds);
       }
 
-      // Snapshot all existing emails currently in the inbox during initial load (at 1s and 3s)
-      // so opening or refreshing the mail tab NEVER triggers an alarm on existing emails!
+      // Try recording baseline immediately; if inbox rows are still loading, the MutationObserver and poll loop
+      // will wait until rows appear and settle for 1.5s before setting isBaselineEstablished = true!
       recordExistingInboxAsBaseline();
-      setTimeout(() => {
-        recordExistingInboxAsBaseline();
-        isBaselineEstablished = true;
-      }, 2500);
 
       const observer = new MutationObserver(() => {
         if (!isBaselineEstablished) {
@@ -779,7 +811,7 @@
         } else {
           recordExistingInboxAsBaseline();
         }
-      }, 2500);
+      }, 2000);
 
       await sendHeartbeatPing();
     } catch (err) {
