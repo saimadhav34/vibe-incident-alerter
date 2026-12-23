@@ -1,5 +1,5 @@
-// Content Script for Vibe Incident Email Alerter v2.0 (Chrome & Edge)
-// Monitors Gmail and Outlook Web 24/7 for incoming Vibe On-Call paging emails and reports live connection health.
+// Content Script for Vibe Incident Email Alerter v2.1 (Chrome & Edge)
+// Features: 24/7 Heartbeat, Screen Strobe Effect, Auto-Open Paged Email, One-Click Copy Incident, Away Mode Banner.
 
 const DEFAULT_KEYWORDS = [
   'vibe on call',
@@ -21,8 +21,13 @@ const DEFAULT_SETTINGS = {
   soundType: 'pagerduty',
   volume: 0.9,
   escalateVolume: true,
-  voiceReadout: true,
+  voiceReadout: false,
   autoReconnectTab: false,
+  screenStrobe: true,
+  autoOpenEmail: false,
+  autoPopWindow: true,
+  connLostAlert: true,
+  autoCopyIncident: false,
   desktopNotification: true,
   inPageBanner: true
 };
@@ -36,7 +41,6 @@ let pendingScanTimer = null;
 let lastMatchedElement = null;
 let heartbeatIntervalId = null;
 
-// Fallback in-page audio context (used only if background offscreen audio is unavailable)
 let fallbackAudioCtx = null;
 let fallbackIntervalId = null;
 
@@ -116,9 +120,7 @@ async function sendHeartbeatPing() {
         timestamp: Date.now()
       }
     });
-  } catch (_err) {
-    // Extension context may be reloading
-  }
+  } catch (_err) {}
 }
 
 function computeEmailFingerprint(provider, sender, subject, snippet) {
@@ -332,9 +334,31 @@ async function markElementHighlighted(element) {
   await new Promise((resolve) => {
     requestAnimationFrame(() => {
       element.classList.add('vibe-incident-matched-row');
+      if (currentSettings.autoOpenEmail) {
+        try {
+          element.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          element.click();
+        } catch (_e) {}
+      }
       resolve();
     });
   });
+}
+
+async function copyIncidentToClipboard(incident) {
+  try {
+    const summary = [
+      `🚨 VIBE ON-CALL PAGE`,
+      `Subject: ${incident.subject || '(No Subject)'}`,
+      `From: ${incident.sender || 'Vibe On Call'} (${incident.provider || detectProvider()})`,
+      `Time: ${new Date(incident.detectedAt || Date.now()).toLocaleString()}`,
+      `Details: ${incident.snippet || ''}`
+    ].join('\n');
+    await navigator.clipboard.writeText(summary);
+    return true;
+  } catch (_e) {
+    return false;
+  }
 }
 
 async function scanInboxBatched() {
@@ -395,6 +419,16 @@ async function scanInboxBatched() {
         }
 
         await markElementHighlighted(match.emailData.element);
+
+        if (currentSettings.autoCopyIncident) {
+          await copyIncidentToClipboard({
+            subject: match.emailData.subject,
+            sender: match.emailData.sender,
+            snippet: match.emailData.snippet,
+            provider,
+            detectedAt: new Date().toISOString()
+          });
+        }
 
         try {
           const response = await chrome.runtime.sendMessage({
@@ -490,14 +524,23 @@ function stopFallbackAudio() {
 
 function removeInPageBanner() {
   const existing = document.getElementById('vibe-incident-alert-banner');
-  if (existing) {
-    existing.remove();
-  }
+  if (existing) existing.remove();
+  const strobe = document.getElementById('vibe-screen-strobe-overlay');
+  if (strobe) strobe.remove();
 }
 
 function renderInPageBanner(incident) {
   removeInPageBanner();
-  if (!incident || currentSettings.inPageBanner === false) return;
+  if (!incident) return;
+
+  // Render Full-Screen Red Strobe Overlay if enabled
+  if (currentSettings.screenStrobe !== false) {
+    const strobe = document.createElement('div');
+    strobe.id = 'vibe-screen-strobe-overlay';
+    document.body.appendChild(strobe);
+  }
+
+  if (currentSettings.inPageBanner === false) return;
 
   const banner = document.createElement('div');
   banner.id = 'vibe-incident-alert-banner';
@@ -560,7 +603,7 @@ function renderInPageBanner(incident) {
     const locateBtn = document.createElement('button');
     locateBtn.type = 'button';
     locateBtn.className = 'vibe-banner-btn vibe-banner-btn-locate';
-    locateBtn.textContent = '🔍 Locate Email';
+    locateBtn.textContent = '🔍 Locate';
     locateBtn.addEventListener('click', () => {
       if (lastMatchedElement) {
         lastMatchedElement.scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -569,6 +612,17 @@ function renderInPageBanner(incident) {
     });
     btnGroup.appendChild(locateBtn);
   }
+
+  const copyBtn = document.createElement('button');
+  copyBtn.type = 'button';
+  copyBtn.className = 'vibe-banner-btn vibe-banner-btn-locate';
+  copyBtn.textContent = '📋 Copy Details';
+  copyBtn.addEventListener('click', async () => {
+    await copyIncidentToClipboard(incident);
+    copyBtn.textContent = '✅ Copied!';
+    setTimeout(() => { copyBtn.textContent = '📋 Copy Details'; }, 1800);
+  });
+  btnGroup.appendChild(copyBtn);
 
   const snoozeBtn = document.createElement('button');
   snoozeBtn.type = 'button';
@@ -650,7 +704,6 @@ async function initContentMonitor() {
       });
     }
 
-    // Real-time 24/7 offline/online detection
     window.addEventListener('offline', () => {
       sendHeartbeatPing();
     });
@@ -659,7 +712,6 @@ async function initContentMonitor() {
       scheduleDebouncedScan();
     });
 
-    // Periodic 15-second heartbeat ping to confirm 24/7 live mail tab connection
     if (heartbeatIntervalId) clearInterval(heartbeatIntervalId);
     heartbeatIntervalId = setInterval(() => {
       sendHeartbeatPing();
@@ -680,6 +732,7 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
 
   if (changes.settings && changes.settings.newValue) {
     currentSettings = { ...DEFAULT_SETTINGS, ...changes.settings.newValue };
+    syncBannerWithAlarmState();
     scheduleDebouncedScan();
   }
 
