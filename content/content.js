@@ -9,7 +9,7 @@ const DEFAULT_KEYWORDS = [
 
 const DEFAULT_SETTINGS = {
   enabled: true,
-  awayMode: true,
+  awayMode: false,
   monitoredEmail: '',
   mailProvider: 'auto',
   keywords: DEFAULT_KEYWORDS,
@@ -448,7 +448,7 @@ async function scanInboxBatched() {
             startFallbackAudio(
               currentSettings.soundType || 'pagerduty',
               currentSettings.volume ?? 0.9,
-              currentSettings.awayMode !== false || currentSettings.loopSound !== false
+              Boolean(currentSettings.awayMode)
             );
           }
         } catch (err) {
@@ -500,9 +500,20 @@ function startFallbackAudio(soundType, volume, loop) {
       osc.stop(now + 0.88);
     };
 
+    let count = 1;
     playOnce();
     if (loop) {
       fallbackIntervalId = setInterval(playOnce, 1100);
+    } else {
+      // Normal mode: play 3 times total then stop
+      fallbackIntervalId = setInterval(() => {
+        if (count >= 3) {
+          stopFallbackAudio();
+          return;
+        }
+        count++;
+        playOnce();
+      }, 1100);
     }
   } catch (err) {
     console.warn('Fallback audio blocked by autoplay policy:', err);
