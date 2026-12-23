@@ -1,5 +1,5 @@
-// Content Script for Vibe Incident Email Alerter (Chrome & Edge)
-// Monitors Gmail and Outlook Web for incoming Vibe On-Call paging emails.
+// Content Script for Vibe Incident Email Alerter v2.0 (Chrome & Edge)
+// Monitors Gmail and Outlook Web 24/7 for incoming Vibe On-Call paging emails and reports live connection health.
 
 const DEFAULT_KEYWORDS = [
   'vibe on call',
@@ -9,16 +9,20 @@ const DEFAULT_KEYWORDS = [
 
 const DEFAULT_SETTINGS = {
   enabled: true,
+  awayMode: true,
   monitoredEmail: '',
   mailProvider: 'auto',
   keywords: DEFAULT_KEYWORDS,
-  matchMode: 'smart', // 'smart' | 'all' | 'any'
+  matchMode: 'smart',
   senderFilter: '',
   unreadOnly: true,
   alertOnExistingUnread: true,
   loopSound: true,
-  soundType: 'siren',
+  soundType: 'pagerduty',
   volume: 0.9,
+  escalateVolume: true,
+  voiceReadout: true,
+  autoReconnectTab: false,
   desktopNotification: true,
   inPageBanner: true
 };
@@ -30,6 +34,7 @@ let hasCompletedInitialScan = false;
 let scanInProgress = false;
 let pendingScanTimer = null;
 let lastMatchedElement = null;
+let heartbeatIntervalId = null;
 
 // Fallback in-page audio context (used only if background offscreen audio is unavailable)
 let fallbackAudioCtx = null;
@@ -55,13 +60,11 @@ function normalizeForMatch(text) {
 }
 
 function detectLoggedInAccountEmail() {
-  // Check page title (Gmail & Outlook Web frequently include the user's email in document.title)
   const titleMatch = (document.title || '').match(/[\w.+-]+@[\w-]+\.[\w.-]+/);
   if (titleMatch) {
     return titleMatch[0].toLowerCase();
   }
 
-  // Check common account badge selectors in Gmail and Outlook Web
   const accountSelectors = [
     'a[aria-label*="@"]',
     'button[aria-label*="@"]',
@@ -80,6 +83,44 @@ function detectLoggedInAccountEmail() {
   return '';
 }
 
+function checkIsSessionExpiredOrOffline() {
+  if (!navigator.onLine) {
+    return { ok: false, reason: 'Browser network is offline (No Internet Connection)' };
+  }
+  const bodyText = (document.body?.innerText || '').toLowerCase();
+  const hasOfflineBanner =
+    bodyText.includes('you appear to be offline') ||
+    bodyText.includes('not connected to the internet') ||
+    bodyText.includes('reconnecting in ') ||
+    bodyText.includes('session has expired');
+  if (hasOfflineBanner) {
+    return { ok: false, reason: 'Mailbox reports connection lost or session expired' };
+  }
+  return { ok: true, reason: '' };
+}
+
+async function sendHeartbeatPing() {
+  try {
+    const provider = detectProvider();
+    const detectedEmail = detectLoggedInAccountEmail();
+    const health = checkIsSessionExpiredOrOffline();
+    await chrome.runtime.sendMessage({
+      type: 'MAILBOX_HEARTBEAT',
+      payload: {
+        provider,
+        detectedEmail,
+        online: health.ok,
+        errorReason: health.reason,
+        url: window.location.href,
+        title: document.title,
+        timestamp: Date.now()
+      }
+    });
+  } catch (_err) {
+    // Extension context may be reloading
+  }
+}
+
 function computeEmailFingerprint(provider, sender, subject, snippet) {
   const normSender = normalizeForMatch(sender).slice(0, 60);
   const normSubject = normalizeForMatch(subject).slice(0, 120);
@@ -94,7 +135,6 @@ function computeEmailFingerprint(provider, sender, subject, snippet) {
 }
 
 function extractGmailRowData(row) {
-  // Handle open message view container as well as inbox row tr.zA
   if (!row.matches('tr.zA')) {
     const subjectEl = document.querySelector('h2.hP');
     const senderEl = document.querySelector('span.gD');
@@ -148,7 +188,6 @@ function extractOutlookRowData(row) {
   const ariaLabel = row.getAttribute('aria-label') || '';
   const ariaLower = ariaLabel.toLowerCase();
 
-  // Check if this is an open reading pane body or live toast alert
   const isReadingPaneOrToast =
     row.getAttribute('role') === 'alert' ||
     ariaLower.includes('message body') ||
@@ -202,7 +241,6 @@ function collectCandidateElements(provider) {
   if (provider === 'Gmail') {
     return Array.from(document.querySelectorAll('tr.zA, div.a3s.aiL'));
   }
-  // Outlook Web (Office 365, Live, Cloud Microsoft on Edge & Chrome)
   const selector = [
     'div[data-convid]',
     '[role="option"][aria-label]',
@@ -227,7 +265,6 @@ function evaluateEmailMatch(emailData, settings) {
     return { matched: false, matchedKeywords: [] };
   }
 
-  // Optional sender filter
   const senderFilterRaw = normalizeForMatch(settings.senderFilter || '');
   if (senderFilterRaw.length > 0) {
     const senderTokens = (settings.senderFilter || '')
@@ -267,10 +304,6 @@ function evaluateEmailMatch(emailData, settings) {
     };
   }
 
-  // 'smart' mode (Default for Vibe On-Call Cibranium Labs paging):
-  // 1. Matches if all configured keywords are present
-  // 2. Also matches if at least 2 of the configured phrases are present (in case inbox snippet truncates the 3rd phrase)
-  // 3. Also matches if "you are being paged" AND ("vibe" or "cibranium") appear anywhere in the row
   if (matchedKeywords.length === activeKeywords.length) {
     return { matched: true, matchedKeywords };
   }
@@ -314,6 +347,8 @@ async function scanInboxBatched() {
     if (detectedEmail) {
       await chrome.storage.local.set({ detectedAccountEmail: detectedEmail });
     }
+
+    await sendHeartbeatPing();
 
     const elements = collectCandidateElements(provider);
     const BATCH_SIZE = 20;
@@ -377,9 +412,9 @@ async function scanInboxBatched() {
 
           if (response && response.triggered && response.usedOffscreen === false) {
             startFallbackAudio(
-              currentSettings.soundType || 'siren',
+              currentSettings.soundType || 'pagerduty',
               currentSettings.volume ?? 0.9,
-              currentSettings.loopSound !== false
+              currentSettings.awayMode !== false || currentSettings.loopSound !== false
             );
           }
         } catch (err) {
@@ -405,10 +440,9 @@ function scheduleDebouncedScan() {
   pendingScanTimer = setTimeout(async () => {
     pendingScanTimer = null;
     await scanInboxBatched();
-  }, 500);
+  }, 450);
 }
 
-// Fallback Web Audio synth if offscreen document is unavailable
 function startFallbackAudio(soundType, volume, loop) {
   stopFallbackAudio();
   try {
@@ -449,9 +483,7 @@ function stopFallbackAudio() {
   if (fallbackAudioCtx && fallbackAudioCtx.state !== 'closed') {
     try {
       fallbackAudioCtx.close();
-    } catch (_e) {
-      // Ignore close error
-    }
+    } catch (_e) {}
     fallbackAudioCtx = null;
   }
 }
@@ -480,7 +512,7 @@ function renderInPageBanner(incident) {
 
   const badge = document.createElement('span');
   badge.className = 'vibe-banner-badge';
-  badge.textContent = '🚨 VIBE ON CALL PAGE';
+  badge.textContent = currentSettings.awayMode !== false ? '🌙 AWAY MODE ALARM' : '🚨 VIBE ON CALL PAGE';
 
   const title = document.createElement('h2');
   title.className = 'vibe-banner-title';
@@ -538,6 +570,19 @@ function renderInPageBanner(incident) {
     btnGroup.appendChild(locateBtn);
   }
 
+  const snoozeBtn = document.createElement('button');
+  snoozeBtn.type = 'button';
+  snoozeBtn.className = 'vibe-banner-btn vibe-banner-btn-locate';
+  snoozeBtn.textContent = '⏱️ Snooze 2m';
+  snoozeBtn.addEventListener('click', async () => {
+    stopFallbackAudio();
+    removeInPageBanner();
+    try {
+      await chrome.runtime.sendMessage({ type: 'SNOOZE_ALARM', minutes: 2 });
+    } catch (_e) {}
+  });
+  btnGroup.appendChild(snoozeBtn);
+
   const ackBtn = document.createElement('button');
   ackBtn.type = 'button';
   ackBtn.className = 'vibe-banner-btn vibe-banner-btn-ack';
@@ -592,7 +637,6 @@ async function initContentMonitor() {
 
     syncBannerWithAlarmState();
 
-    // Observe inbox DOM changes for newly arriving emails
     const observer = new MutationObserver(() => {
       scheduleDebouncedScan();
     });
@@ -606,10 +650,26 @@ async function initContentMonitor() {
       });
     }
 
-    // Run initial scan once inbox DOM settles
+    // Real-time 24/7 offline/online detection
+    window.addEventListener('offline', () => {
+      sendHeartbeatPing();
+    });
+    window.addEventListener('online', () => {
+      sendHeartbeatPing();
+      scheduleDebouncedScan();
+    });
+
+    // Periodic 15-second heartbeat ping to confirm 24/7 live mail tab connection
+    if (heartbeatIntervalId) clearInterval(heartbeatIntervalId);
+    heartbeatIntervalId = setInterval(() => {
+      sendHeartbeatPing();
+    }, 15000);
+
+    await sendHeartbeatPing();
+
     setTimeout(async () => {
       await scanInboxBatched();
-    }, 1500);
+    }, 1200);
   } catch (err) {
     console.error('Failed to initialize Vibe Incident Content Monitor:', err);
   }
