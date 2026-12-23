@@ -105,9 +105,8 @@ async function initializeDefaults() {
       updates.settings = merged;
     }
 
-    if (!stored.alarmState) {
-      updates.alarmState = DEFAULT_ALARM_STATE;
-    }
+    // Always start with alarmState inactive on startup/reload so opening mail never triggers a stale alarm
+    updates.alarmState = DEFAULT_ALARM_STATE;
 
     if (!Array.isArray(stored.incidentHistory)) {
       updates.incidentHistory = [];
@@ -443,6 +442,20 @@ async function triggerIncidentAlarm(payload, senderTab) {
     voiceReadout: Boolean(settings.voiceReadout),
     voiceText
   });
+
+  // In Normal Mode (Away Mode OFF), automatically clear active alarm state after the 3 rings finish (~6s)
+  // so reopening/refreshing the mail tab later never re-triggers the old alarm!
+  if (!isAwayMode) {
+    setTimeout(() => {
+      chrome.storage.local.set({
+        alarmState: {
+          active: false,
+          incident: null,
+          acknowledgedAt: new Date().toISOString()
+        }
+      }).catch(() => {});
+    }, 6500);
+  }
 
   if (settings.autoPopWindow !== false) {
     await focusMailTab(incident.tabId, incident.windowId);
