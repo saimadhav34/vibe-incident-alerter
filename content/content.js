@@ -1,5 +1,5 @@
-// Content Script for Vibe Incident Email Alerter v2.2 (Chrome & Edge)
-// Real-time DOM & Mutation Monitor for Gmail & Outlook Web with instant keyword detection.
+// Content Script for Vibe Incident Email Alerter v2.3 (Chrome & Edge)
+// Strictly triggers ONLY when a brand-new matching email arrives in the inbox — never on page open, refresh, or clicking existing emails.
 (() => {
   if (window.__vibeContentScriptLoaded) return;
   window.__vibeContentScriptLoaded = true;
@@ -18,8 +18,8 @@
     keywords: DEFAULT_KEYWORDS,
     matchMode: 'smart',
     senderFilter: '',
-    unreadOnly: false,
-    alertOnExistingUnread: true,
+    unreadOnly: true,
+    alertOnExistingUnread: false,
     loopSound: true,
     soundType: 'pagerduty',
     volume: 0.9,
@@ -37,17 +37,15 @@
 
   let currentSettings = { ...DEFAULT_SETTINGS };
   let currentAlarmState = { active: false, incident: null };
-  let hasCompletedInitialScan = false;
+  let isBaselineEstablished = false;
   let scanInProgress = false;
   let pendingScanTimer = null;
   let lastMatchedElement = null;
   let heartbeatIntervalId = null;
   let pollScanIntervalId = null;
 
-  // Track seen row signatures so existing rows don't re-trigger every second,
-  // while ANY newly arriving email or updated thread triggers immediately!
-  const knownRowSignatures = new Map(); // element -> signature string
-  const triggeredSignatures = new Map(); // signature -> timestampMs
+  // Persistent + in-memory set of email keys already present in inbox so opening/refreshing mail NEVER triggers on existing emails
+  let knownEmailKeys = new Set();
 
   let fallbackAudioEl = null;
   let fallbackAudioCtx = null;
@@ -140,46 +138,55 @@
     );
   }
 
-  function computeRowSignature(provider, el, emailData) {
-    const domId =
-      el.getAttribute('data-convid') ||
-      el.getAttribute('data-legacy-message-id') ||
-      el.getAttribute('data-message-id') ||
-      el.getAttribute('data-thread-id') ||
-      el.getAttribute('id') ||
-      '';
-    const rawText = (el.innerText || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 260);
-    const raw = `${provider}|${domId}|${emailData.isUnread ? 'U' : 'R'}|${rawText}`;
-    let hash = 2166136261;
-    for (let i = 0; i < raw.length; i++) {
-      hash ^= raw.charCodeAt(i);
-      hash = Math.imul(hash, 16777619);
+  // Compute a stable identity key for an inbox email row that:
+  // 1) Does NOT change when you click/read the email or refresh the page
+  // 2) DOES change when a brand-new email arrives (even with the same subject/body)
+  function computeStableEmailKey(provider, row, emailData) {
+    if (provider === 'Gmail') {
+      const lastMsgNode = row.querySelector('[data-legacy-last-message-id], [data-message-id], [data-thread-id], [data-legacy-thread-id]');
+      const msgId = lastMsgNode
+        ? (
+            lastMsgNode.getAttribute('data-legacy-last-message-id') ||
+            lastMsgNode.getAttribute('data-message-id') ||
+            lastMsgNode.getAttribute('data-thread-id') ||
+            lastMsgNode.getAttribute('data-legacy-thread-id') ||
+            ''
+          )
+        : (row.id || '');
+      const threadCount = (row.querySelector('.lj, .bx0')?.textContent || '1').trim();
+      const timeCell = row.querySelector('td.xW span[title], td.xW');
+      const timeStamp = timeCell
+        ? (timeCell.getAttribute('title') || timeCell.textContent || '').trim()
+        : '';
+      const raw = `gmail|${msgId}|${threadCount}|${timeStamp}|${normalizeForMatch(emailData.subject).slice(0, 80)}`;
+      return raw;
     }
-    return `sig-${(hash >>> 0).toString(16)}`;
+
+    // Outlook Web
+    const convNode = row.closest('[data-convid]') || row.querySelector('[data-convid]') || row;
+    const convId =
+      convNode.getAttribute('data-convid') ||
+      convNode.getAttribute('data-item-index') ||
+      convNode.getAttribute('id') ||
+      '';
+    const rowText = (row.innerText || row.getAttribute('aria-label') || '').replace(/\s+/g, ' ');
+    const timeMatch = rowText.match(/\b\d{1,2}:\d{2}\s*(?:AM|PM)?\b/i);
+    const timeToken = timeMatch ? timeMatch[0].toLowerCase() : '';
+    const raw = `outlook|${convId}|${timeToken}|${normalizeForMatch(emailData.sender).slice(0, 40)}|${normalizeForMatch(emailData.subject).slice(0, 80)}|${normalizeForMatch(emailData.snippet).slice(0, 60)}`;
+    return raw;
+  }
+
+  async function persistKnownEmailKeys() {
+    try {
+      const arr = Array.from(knownEmailKeys).slice(-300);
+      await chrome.storage.local.set({ seenEmailIds: arr });
+    } catch (_e) {}
   }
 
   function extractGmailRowData(row) {
-    if (!row.matches('tr.zA')) {
-      const subjectEl = document.querySelector('h2.hP');
-      const senderEl = document.querySelector('span.gD');
-      const bodyText = (row.innerText || '').trim();
-      const sender = senderEl
-        ? `${senderEl.textContent || ''} ${senderEl.getAttribute('email') || ''}`.trim()
-        : 'Vibe On Call';
-      const subject = subjectEl ? (subjectEl.textContent || '').trim() : 'Gmail Message';
-      return {
-        element: row,
-        isUnread: true,
-        sender,
-        subject,
-        snippet: bodyText.slice(0, 220),
-        fullText: `${sender} ${subject} ${bodyText}`
-      };
-    }
-
     const isUnread =
       row.classList.contains('zE') ||
-      row.querySelector('.zF, b') !== null ||
+      row.querySelector('.zF') !== null ||
       Boolean(row.getAttribute('aria-label') && row.getAttribute('aria-label').toLowerCase().includes('unread'));
 
     const senderNodes = row.querySelectorAll('.yW [email], .zF, .yX span[email], .yW span');
@@ -216,26 +223,9 @@
     const combinedAria = `${ariaLabel} ${childAria}`;
     const ariaLower = combinedAria.toLowerCase();
 
-    const isReadingPaneOrToast =
-      row.getAttribute('role') === 'alert' ||
-      row.getAttribute('role') === 'document' ||
-      row.id === 'UniqueMessageBody' ||
-      ariaLower.includes('message body');
-
-    // Check unread via aria-label, unread badge/icon, or bold font weight in Outlook
-    let hasBoldText = false;
-    try {
-      const firstSpan = row.querySelector('span, div');
-      if (firstSpan) {
-        const fw = window.getComputedStyle(firstSpan).fontWeight;
-        hasBoldText = Number(fw) >= 600 || fw === 'bold';
-      }
-    } catch (_e) {}
-
     const isUnread =
-      isReadingPaneOrToast ||
-      ariaLower.includes('unread') ||
-      hasBoldText ||
+      ariaLower.startsWith('unread') ||
+      ariaLower.includes(' unread ') ||
       row.querySelector('[title*="Unread" i], [aria-label*="Unread" i], [class*="unread" i]') !== null;
 
     const senderEl = row.querySelector('[title*="@"], [data-testid*="sender" i], span[title]');
@@ -276,40 +266,27 @@
     };
   }
 
-  function collectCandidateElements(provider) {
+  // Only inspect inbox list rows (NOT the reading pane body, so clicking/opening old emails never triggers an alarm!)
+  function collectInboxRowElements(provider) {
     if (provider === 'Gmail') {
-      return Array.from(
-        document.querySelectorAll('tr.zA, div.a3s, div[data-message-id]')
-      ).filter(el => !isOwnExtensionElement(el));
+      return Array.from(document.querySelectorAll('tr.zA')).filter(el => !isOwnExtensionElement(el));
     }
 
-    // Outlook Web (Office 365, Live, Cloud Microsoft) — covers all list views, reading panes, and live toasts
     const selector = [
       'div[data-convid]',
-      '[role="option"]',
-      '[role="listitem"]',
-      '[role="row"]',
-      '[id^="AQAA"]',
-      '[aria-label*="Message body" i]',
-      '[role="document"]',
-      '#UniqueMessageBody',
-      '[role="alert"]'
+      '[role="option"][aria-label]',
+      '[role="listitem"][aria-label]',
+      '[role="row"][aria-label]'
     ].join(', ');
 
     return Array.from(document.querySelectorAll(selector)).filter(el => {
       if (isOwnExtensionElement(el)) return false;
       const txt = (el.innerText || el.getAttribute('aria-label') || '').trim();
-      return txt.length >= 4;
+      return txt.length >= 6;
     });
   }
 
-  function evaluateEmailMatch(emailData, settings, isNewArrivalAfterInit) {
-    // Only enforce unreadOnly on old emails during initial page load;
-    // if a brand-new email arrives while the tab is open, ALWAYS check its keywords even if Outlook auto-selects it as read!
-    if (settings.unreadOnly && !emailData.isUnread && !isNewArrivalAfterInit) {
-      return { matched: false, matchedKeywords: [] };
-    }
-
+  function evaluateEmailMatch(emailData, settings) {
     const rawKeywords =
       Array.isArray(settings.keywords) && settings.keywords.length > 0
         ? settings.keywords
@@ -355,8 +332,6 @@
       };
     }
 
-    // Both 'smart' (Default) and 'any' match immediately whenever ANY configured keyword is present
-    // (because inbox row previews often truncate the body after the first keyword!)
     return {
       matched: matchedKeywords.length > 0,
       matchedKeywords
@@ -423,6 +398,21 @@
     }
   }
 
+  // Record all existing emails currently in the inbox as the baseline without triggering any alarm!
+  function recordExistingInboxAsBaseline() {
+    const provider = detectProvider();
+    const rows = collectInboxRowElements(provider);
+    for (const row of rows) {
+      const emailData = provider === 'Gmail' ? extractGmailRowData(row) : extractOutlookRowData(row);
+      const key = computeStableEmailKey(provider, row, emailData);
+      knownEmailKeys.add(key);
+    }
+    if (rows.length > 0) {
+      isBaselineEstablished = true;
+      persistKnownEmailKeys();
+    }
+  }
+
   async function scanInboxBatched() {
     if (scanInProgress || !currentSettings.enabled) return;
     scanInProgress = true;
@@ -434,117 +424,98 @@
         await chrome.storage.local.set({ detectedAccountEmail: detectedEmail });
       }
 
-      const elements = collectCandidateElements(provider);
-      const BATCH_SIZE = 25;
-      let triggeredInThisScan = false;
+      const allRows = collectInboxRowElements(provider);
+      if (allRows.length === 0) {
+        return;
+      }
 
-      for (let i = 0; i < elements.length; i += BATCH_SIZE) {
-        const batch = elements.slice(i, i + BATCH_SIZE);
-        const batchMatches = [];
+      // If baseline hasn't been established yet in this tab, silently snapshot all current inbox rows!
+      if (!isBaselineEstablished) {
+        recordExistingInboxAsBaseline();
+        return;
+      }
 
-        await new Promise((resolve) => {
-          requestAnimationFrame(() => {
-            for (const el of batch) {
-              const emailData =
-                provider === 'Gmail' ? extractGmailRowData(el) : extractOutlookRowData(el);
-              if (!emailData.subject && !emailData.fullText.trim()) continue;
+      // New emails always arrive at the top of the inbox (check top 5 rows for new arrivals,
+      // while recording any scrolled-in older rows below index 4 into knownEmailKeys silently)
+      for (let idx = 5; idx < allRows.length; idx++) {
+        const r = allRows[idx];
+        const d = provider === 'Gmail' ? extractGmailRowData(r) : extractOutlookRowData(r);
+        knownEmailKeys.add(computeStableEmailKey(provider, r, d));
+      }
 
-              const sig = computeRowSignature(provider, el, emailData);
-              const previousSig = knownRowSignatures.get(el);
-              const isNewOrUpdatedRow = previousSig !== sig;
-              knownRowSignatures.set(el, sig);
+      const topRows = allRows.slice(0, 5);
+      for (let i = 0; i < topRows.length; i++) {
+        const el = topRows[i];
+        const emailData = provider === 'Gmail' ? extractGmailRowData(el) : extractOutlookRowData(el);
+        if (!emailData.subject && !emailData.fullText.trim()) continue;
 
-              if (!isNewOrUpdatedRow) {
-                continue;
-              }
+        const key = computeStableEmailKey(provider, el, emailData);
 
-              // Avoid firing twice in the same 8-second window when clicking a row changes its read/unread signature
-              const contentKey = normalizeForMatch(`${emailData.sender}|${emailData.subject}|${emailData.snippet}`).slice(0, 160);
-              const lastTrigAt = triggeredSignatures.get(contentKey) || 0;
-              if (Date.now() - lastTrigAt < 8000) {
-                continue;
-              }
+        // If this email was already in the inbox, skip it!
+        if (knownEmailKeys.has(key)) {
+          continue;
+        }
 
-              const { matched, matchedKeywords } = evaluateEmailMatch(
-                emailData,
-                currentSettings,
-                hasCompletedInitialScan
-              );
+        // Mark this new row as seen immediately so it only triggers ONCE when it arrives
+        knownEmailKeys.add(key);
+        await persistKnownEmailKeys();
 
-              if (matched) {
-                batchMatches.push({
-                  sig,
-                  contentKey,
-                  emailData,
-                  matchedKeywords
-                });
-              }
-            }
-            resolve();
+        // Only trigger if the newly arrived top email matches the configured keywords
+        // (and if unreadOnly is enabled, is unread or at the very top slot index 0)
+        if (currentSettings.unreadOnly && !emailData.isUnread && i > 0) {
+          continue;
+        }
+
+        const { matched, matchedKeywords } = evaluateEmailMatch(emailData, currentSettings);
+        if (!matched) {
+          continue;
+        }
+
+        const uniqueIncidentId = `vibe-${Date.now()}`;
+        await markElementHighlighted(emailData.element);
+
+        if (currentSettings.autoCopyIncident) {
+          await copyIncidentToClipboard({
+            subject: emailData.subject,
+            sender: emailData.sender,
+            snippet: emailData.snippet,
+            provider,
+            detectedAt: new Date().toISOString()
           });
-        });
+        }
 
-        for (const match of batchMatches) {
-          if (!hasCompletedInitialScan && currentSettings.alertOnExistingUnread === false) {
-            continue;
-          }
-
-          if (triggeredInThisScan) {
-            break;
-          }
-          triggeredInThisScan = true;
-          triggeredSignatures.set(match.contentKey, Date.now());
-
-          // Generate a unique incident ID so every new email arrival triggers the alarm!
-          const uniqueIncidentId = `${match.sig}-${Date.now()}`;
-
-          await markElementHighlighted(match.emailData.element);
-
-          if (currentSettings.autoCopyIncident) {
-            await copyIncidentToClipboard({
-              subject: match.emailData.subject,
-              sender: match.emailData.sender,
-              snippet: match.emailData.snippet,
+        try {
+          const response = await chrome.runtime.sendMessage({
+            type: 'INCIDENT_DETECTED',
+            payload: {
+              id: uniqueIncidentId,
+              subject: emailData.subject,
+              sender: emailData.sender,
+              snippet: emailData.snippet,
               provider,
-              detectedAt: new Date().toISOString()
-            });
-          }
-
-          try {
-            const response = await chrome.runtime.sendMessage({
-              type: 'INCIDENT_DETECTED',
-              payload: {
-                id: uniqueIncidentId,
-                subject: match.emailData.subject,
-                sender: match.emailData.sender,
-                snippet: match.emailData.snippet,
-                provider,
-                accountEmail: detectedEmail || currentSettings.monitoredEmail || '',
-                matchedKeywords: match.matchedKeywords
-              }
-            });
-
-            if (!response || response.usedOffscreen === false) {
-              startFallbackAudio(
-                currentSettings.soundType || 'pagerduty',
-                currentSettings.volume ?? 0.9,
-                Boolean(currentSettings.awayMode)
-              );
+              accountEmail: detectedEmail || currentSettings.monitoredEmail || '',
+              matchedKeywords
             }
-          } catch (err) {
-            console.warn('Fallback audio triggered directly in tab:', err);
+          });
+
+          if (!response || response.usedOffscreen === false) {
             startFallbackAudio(
               currentSettings.soundType || 'pagerduty',
               currentSettings.volume ?? 0.9,
               Boolean(currentSettings.awayMode)
             );
           }
+        } catch (_err) {
+          startFallbackAudio(
+            currentSettings.soundType || 'pagerduty',
+            currentSettings.volume ?? 0.9,
+            Boolean(currentSettings.awayMode)
+          );
         }
 
-        if (triggeredInThisScan) break;
+        // Trigger once per scan batch
+        break;
       }
-
-      hasCompletedInitialScan = true;
     } catch (err) {
       console.error('Error during inbox scan:', err);
     } finally {
@@ -557,10 +528,9 @@
     pendingScanTimer = setTimeout(async () => {
       pendingScanTimer = null;
       await scanInboxBatched();
-    }, 300);
+    }, 350);
   }
 
-  // Fallback audio player inside the page (plays official PagerDuty MP3 or Web Audio synth)
   function startFallbackAudio(soundType, volume, loop) {
     stopFallbackAudio();
     try {
@@ -585,40 +555,8 @@
         }
       });
 
-      audio.play().catch(() => {
-        // If HTML5 Audio is blocked, fall back to Web Audio API oscillator
-        const AudioContextClass = globalThis.AudioContext || globalThis.webkitAudioContext;
-        if (!AudioContextClass) return;
-        fallbackAudioCtx = new AudioContextClass();
-        let synthCount = 1;
-        const playOnce = () => {
-          if (!fallbackAudioCtx || fallbackAudioCtx.state === 'closed') return;
-          const now = fallbackAudioCtx.currentTime;
-          const osc = fallbackAudioCtx.createOscillator();
-          const gain = fallbackAudioCtx.createGain();
-          osc.type = soundType === 'pager' ? 'square' : 'sawtooth';
-          osc.frequency.setValueAtTime(660, now);
-          osc.frequency.linearRampToValueAtTime(940, now + 0.4);
-          gain.gain.setValueAtTime(Math.max(0.05, volume * 0.4), now);
-          gain.gain.exponentialRampToValueAtTime(0.001, now + 0.85);
-          osc.connect(gain);
-          gain.connect(fallbackAudioCtx.destination);
-          osc.start(now);
-          osc.stop(now + 0.88);
-        };
-        playOnce();
-        fallbackIntervalId = setInterval(() => {
-          if (!loop && synthCount >= 3) {
-            stopFallbackAudio();
-            return;
-          }
-          synthCount++;
-          playOnce();
-        }, 1100);
-      });
-    } catch (err) {
-      console.warn('Fallback audio error:', err);
-    }
+      audio.play().catch(() => {});
+    } catch (_err) {}
   }
 
   function stopFallbackAudio() {
@@ -789,28 +727,35 @@
 
   async function initContentMonitor() {
     try {
-      const stored = await chrome.storage.local.get(['settings', 'alarmState']);
+      const stored = await chrome.storage.local.get(['settings', 'alarmState', 'seenEmailIds']);
 
       if (stored.settings) {
         currentSettings = { ...DEFAULT_SETTINGS, ...stored.settings };
       }
-      if (stored.alarmState) {
-        currentAlarmState = stored.alarmState;
+      if (Array.isArray(stored.seenEmailIds)) {
+        knownEmailKeys = new Set(stored.seenEmailIds);
       }
 
-      syncBannerWithAlarmState();
+      // Snapshot all existing emails currently in the inbox during initial load (at 1s and 3s)
+      // so opening or refreshing the mail tab NEVER triggers an alarm on existing emails!
+      recordExistingInboxAsBaseline();
+      setTimeout(() => {
+        recordExistingInboxAsBaseline();
+        isBaselineEstablished = true;
+      }, 2500);
 
       const observer = new MutationObserver(() => {
-        scheduleDebouncedScan();
+        if (!isBaselineEstablished) {
+          recordExistingInboxAsBaseline();
+        } else {
+          scheduleDebouncedScan();
+        }
       });
 
       if (document.body) {
         observer.observe(document.body, {
           childList: true,
-          subtree: true,
-          characterData: true,
-          attributes: true,
-          attributeFilter: ['class', 'aria-label', 'title']
+          subtree: true
         });
       }
 
@@ -827,14 +772,16 @@
         sendHeartbeatPing();
       }, 15000);
 
-      // Continuous fast 2.5-second poll in addition to MutationObserver so zero emails are ever missed
       if (pollScanIntervalId) clearInterval(pollScanIntervalId);
       pollScanIntervalId = setInterval(() => {
-        scanInboxBatched();
+        if (isBaselineEstablished) {
+          scanInboxBatched();
+        } else {
+          recordExistingInboxAsBaseline();
+        }
       }, 2500);
 
       await sendHeartbeatPing();
-      await scanInboxBatched();
     } catch (err) {
       console.error('Failed to initialize Vibe Incident Content Monitor:', err);
     }
@@ -846,11 +793,6 @@
     if (changes.settings && changes.settings.newValue) {
       currentSettings = { ...DEFAULT_SETTINGS, ...changes.settings.newValue };
       syncBannerWithAlarmState();
-      // Reset known signatures when keywords change so new keywords immediately scan current inbox
-      if (changes.settings.oldValue?.keywords?.join('|') !== changes.settings.newValue?.keywords?.join('|')) {
-        knownRowSignatures.clear();
-      }
-      scheduleDebouncedScan();
     }
 
     if (changes.alarmState && changes.alarmState.newValue) {
@@ -871,16 +813,18 @@
 
     if (message.type === 'TRIGGER_SCAN') {
       (async () => {
-        await scanInboxBatched();
+        if (isBaselineEstablished) {
+          await scanInboxBatched();
+        } else {
+          recordExistingInboxAsBaseline();
+        }
         sendResponse({ ok: true });
       })();
       return true;
     }
 
     if (message.type === 'RESET_SEEN_SIGNATURES') {
-      knownRowSignatures.clear();
-      triggeredSignatures.clear();
-      scanInboxBatched();
+      recordExistingInboxAsBaseline();
       sendResponse({ ok: true });
       return false;
     }
@@ -893,10 +837,10 @@
           return;
         }
         const provider = detectProvider();
-        const elements = collectCandidateElements(provider);
+        const elements = collectInboxRowElements(provider);
         for (const el of elements) {
           const emailData = provider === 'Gmail' ? extractGmailRowData(el) : extractOutlookRowData(el);
-          const { matched } = evaluateEmailMatch({ ...emailData, isUnread: true }, currentSettings, true);
+          const { matched } = evaluateEmailMatch(emailData, currentSettings);
           if (matched) {
             lastMatchedElement = el;
             const opened = openMatchedEmailRow(el);
