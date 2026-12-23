@@ -12,7 +12,6 @@
     <div class="brand">
       <div class="brand-icon" aria-hidden="true">
         <span>V!</span>
-        <span class="brand-ring"></span>
       </div>
       <div>
         <div class="brand-title-row">
@@ -22,11 +21,32 @@
         <p class="brand-subtitle">Cibranium Labs • PagerDuty Audio Engine</p>
       </div>
     </div>
-    <label class="toggle-switch" title="Enable or disable 24/7 email monitoring">
-      <input type="checkbox" id="enabledToggle" checked>
-      <span class="toggle-slider"></span>
-    </label>
+    <div class="header-right">
+      <button type="button" id="quickBreakBtn" class="break-btn" title="Pause alarms for 15 minutes then auto-resume">
+        ☕ 15m Break
+      </button>
+      <label class="toggle-switch" title="Master Monitoring ON / OFF">
+        <input type="checkbox" id="enabledToggle" checked>
+        <span class="toggle-slider"></span>
+      </label>
+    </div>
   </header>
+
+  <!-- Live Telemetry Strip -->
+  <section class="telemetry-strip">
+    <div class="stat-box">
+      <span class="stat-val" id="statTotalPages">0</span>
+      <span class="stat-lbl">Pages Caught</span>
+    </div>
+    <div class="stat-box">
+      <span class="stat-val" id="statAvgAck">--</span>
+      <span class="stat-lbl">Avg Ack Time</span>
+    </div>
+    <div class="stat-box">
+      <span class="stat-val" id="statHeartbeat">Live</span>
+      <span class="stat-lbl">24/7 Watchdog</span>
+    </div>
+  </section>
 
   <!-- 24/7 Connection Lost Error Popup Banner -->
   <section id="connectionLostPanel" class="conn-lost-panel hidden" role="alert">
@@ -79,39 +99,144 @@
           <div>
             <div class="away-title-line">
               <h2 class="away-title">Away Mode</h2>
-              <span id="awayStatusBadge" class="away-badge">CONTINUOUS LOOP</span>
+              <span id="awayStatusBadge" class="away-badge">ON • CONTINUOUS</span>
             </div>
             <p class="away-subtitle">
-              Plays alarm continuously non-stop until you click <strong>Acknowledge</strong>
+              Triggers PagerDuty / custom audio non-stop until you click <strong>Acknowledge</strong>
             </p>
           </div>
         </div>
-        <label class="toggle-switch toggle-purple" title="Toggle Away Mode">
+        <label class="toggle-switch toggle-purple" title="Turn Away Mode ON or OFF">
           <input type="checkbox" id="awayModeToggle" checked>
           <span class="toggle-slider"></span>
         </label>
       </div>
+    </section>
 
-      <div class="away-features-grid">
-        <label class="feature-pill">
-          <input type="checkbox" id="escalateVolumeCheckbox" checked>
-          <span>📈 Boost Volume 100%</span>
-        </label>
-        <label class="feature-pill">
-          <input type="checkbox" id="voiceReadoutCheckbox">
-          <span>🗣️ AI Voice Readout</span>
-        </label>
-        <label class="feature-pill">
-          <input type="checkbox" id="autoReconnectCheckbox">
-          <span>🛡️ 24/7 Auto-Heal Tab</span>
-        </label>
+    <!-- Section 1: Smart Features ON / OFF Control Center -->
+    <section class="card">
+      <div class="card-header">
+        <h2 class="card-title">1. Smart Features (ON / OFF Controls)</h2>
+        <span class="pd-badge" id="activeFeaturesCountBadge">8 Active</span>
+      </div>
+
+      <div class="feature-toggles-list">
+        <div class="feature-row">
+          <div class="feature-info">
+            <span class="feature-name">🚨 Full-Screen Red Strobe Flash</span>
+            <span class="feature-desc">Flashes screen borders red/purple when paged</span>
+          </div>
+          <label class="toggle-switch toggle-sm">
+            <input type="checkbox" id="screenStrobeToggle" checked>
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
+
+        <div class="feature-row">
+          <div class="feature-info">
+            <span class="feature-name">📈 Progressive Volume Boost (100%)</span>
+            <span class="feature-desc">Escalates alarm to max volume after 15s</span>
+          </div>
+          <label class="toggle-switch toggle-sm">
+            <input type="checkbox" id="escalateVolumeCheckbox" checked>
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
+
+        <div class="feature-row">
+          <div class="feature-info">
+            <span class="feature-name">🗣️ AI Voice Incident Readout (TTS)</span>
+            <span class="feature-desc">Speaks incident subject &amp; sender out loud</span>
+          </div>
+          <label class="toggle-switch toggle-sm">
+            <input type="checkbox" id="voiceReadoutCheckbox">
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
+
+        <div class="feature-row">
+          <div class="feature-info">
+            <span class="feature-name">🪟 Auto-Pop Browser Window to Front</span>
+            <span class="feature-desc">Focuses mail window immediately on page</span>
+          </div>
+          <label class="toggle-switch toggle-sm">
+            <input type="checkbox" id="autoPopWindowToggle" checked>
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
+
+        <div class="feature-row">
+          <div class="feature-info">
+            <span class="feature-name">🎯 Auto-Click &amp; Open Paged Email</span>
+            <span class="feature-desc">Opens the matching email row automatically</span>
+          </div>
+          <label class="toggle-switch toggle-sm">
+            <input type="checkbox" id="autoOpenEmailToggle">
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
+
+        <div class="feature-row">
+          <div class="feature-info">
+            <span class="feature-name">🛡️ 24/7 Auto-Heal &amp; Reopen Mail Tab</span>
+            <span class="feature-desc">Reopens mailbox tab if accidentally closed</span>
+          </div>
+          <label class="toggle-switch toggle-sm">
+            <input type="checkbox" id="autoReconnectCheckbox">
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
+
+        <div class="feature-row">
+          <div class="feature-info">
+            <span class="feature-name">🔔 24/7 Connection-Lost Alert &amp; Beep</span>
+            <span class="feature-desc">Warns immediately if mail tab disconnects</span>
+          </div>
+          <label class="toggle-switch toggle-sm">
+            <input type="checkbox" id="connLostAlertToggle" checked>
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
+
+        <div class="feature-row">
+          <div class="feature-info">
+            <span class="feature-name">📋 Auto-Copy Incident to Clipboard</span>
+            <span class="feature-desc">Copies incident details for instant Slack paste</span>
+          </div>
+          <label class="toggle-switch toggle-sm">
+            <input type="checkbox" id="autoCopyIncidentToggle">
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
+
+        <div class="feature-row">
+          <div class="feature-info">
+            <span class="feature-name">🖥️ OS Desktop Notification Popup</span>
+            <span class="feature-desc">Shows system notification over all apps</span>
+          </div>
+          <label class="toggle-switch toggle-sm">
+            <input type="checkbox" id="desktopNotifCheckbox" checked>
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
+
+        <div class="feature-row">
+          <div class="feature-info">
+            <span class="feature-name">🔥 In-Page Flashing Alert Banner</span>
+            <span class="feature-desc">Shows alert bar inside Outlook / Gmail</span>
+          </div>
+          <label class="toggle-switch toggle-sm">
+            <input type="checkbox" id="inPageBannerCheckbox" checked>
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
       </div>
     </section>
 
-    <!-- Section 1: Audio Studio (PagerDuty Official Audio + Custom Audio Dropbox) -->
+    <!-- Section 2: Audio Studio (PagerDuty Official Audio + Custom Audio Dropbox) -->
     <section class="card">
       <div class="card-header">
-        <h2 class="card-title">1. Alarm Audio Studio</h2>
+        <h2 class="card-title">2. Alarm Audio Studio</h2>
         <span class="pd-badge">PagerDuty Audio Ready</span>
       </div>
 
@@ -149,7 +274,6 @@
           </div>
         </div>
 
-        <!-- Loaded Custom Audio Pill -->
         <div id="customAudioBar" class="custom-audio-bar hidden">
           <span class="custom-audio-name" id="customAudioNameLabel">🎵 custom.mp3</span>
           <div class="custom-audio-actions">
@@ -168,10 +292,10 @@
       </div>
     </section>
 
-    <!-- Section 2: 24/7 Mailbox Connection -->
+    <!-- Section 3: 24/7 Mailbox Connection -->
     <section class="card">
       <div class="card-header">
-        <h2 class="card-title">2. 24/7 Mailbox Connection</h2>
+        <h2 class="card-title">3. 24/7 Mailbox Connection</h2>
         <span id="connectionBadge" class="conn-badge conn-badge-warn">Checking...</span>
       </div>
 
@@ -205,10 +329,10 @@
       </div>
     </section>
 
-    <!-- Section 3: Vibe On-Call Keywords -->
+    <!-- Section 4: Vibe On-Call Keywords -->
     <section class="card">
       <div class="card-header">
-        <h2 class="card-title">3. Vibe On-Call Trigger Rules</h2>
+        <h2 class="card-title">4. Vibe On-Call Trigger Rules</h2>
         <button type="button" id="resetKeywordsBtn" class="link-btn">Restore Preset</button>
       </div>
 
@@ -257,21 +381,13 @@
           <input type="checkbox" id="loopSoundCheckbox" checked>
           <span>Loop sound even when Away Mode is off</span>
         </label>
-        <label class="checkbox-row">
-          <input type="checkbox" id="desktopNotifCheckbox" checked>
-          <span>Show OS desktop notifications</span>
-        </label>
-        <label class="checkbox-row">
-          <input type="checkbox" id="inPageBannerCheckbox" checked>
-          <span>Show flashing alert banner inside Outlook / Gmail</span>
-        </label>
       </div>
     </section>
 
-    <!-- Section 4: Test & Recent Pages -->
+    <!-- Section 5: Test & Recent Pages -->
     <section class="card">
       <div class="card-header">
-        <h2 class="card-title">4. Live Test &amp; Incident Log</h2>
+        <h2 class="card-title">5. Live Test &amp; Incident Log</h2>
         <button type="button" id="clearHistoryBtn" class="link-btn">Clear Log</button>
       </div>
 
