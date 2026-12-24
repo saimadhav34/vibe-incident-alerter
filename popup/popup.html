@@ -3,422 +3,170 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Vibe On-Call Alerter 24/7</title>
+  <title>Vibe On-Call</title>
   <link rel="stylesheet" href="popup.css">
 </head>
 <body>
   <!-- Header -->
-  <header class="app-header">
+  <header class="header">
     <div class="brand">
-      <div class="brand-icon" aria-hidden="true">
-        <span>V!</span>
-      </div>
+      <div class="logo">V</div>
       <div>
-        <div class="brand-title-row">
-          <h1 class="brand-title">Vibe On-Call 24/7</h1>
-          <span id="livePulsePill" class="pulse-pill pulse-ok">● 24/7 LIVE</span>
+        <div class="title-row">
+          <h1 class="title">Vibe On-Call</h1>
+          <span id="connectionBadge" class="status-pill status-ok">Connected</span>
         </div>
-        <p class="brand-subtitle">Cibranium Labs • PagerDuty Audio Engine</p>
+        <p id="connectionSubtext" class="subtitle">24/7 Inbox Monitor</p>
       </div>
     </div>
-    <div class="header-right">
-      <button type="button" id="quickBreakBtn" class="break-btn" title="Pause alarms for 15 minutes then auto-resume">
-        ☕ 15m Break
-      </button>
-      <label class="toggle-switch" title="Master Monitoring ON / OFF">
-        <input type="checkbox" id="enabledToggle" checked>
-        <span class="toggle-slider"></span>
-      </label>
-    </div>
+    <label class="switch" title="Enable / Disable Monitoring">
+      <input type="checkbox" id="enabledToggle" checked>
+      <span class="slider"></span>
+    </label>
   </header>
 
-  <!-- Live Telemetry Strip (with Checker Plus Unread Counter) -->
-  <section class="telemetry-strip">
-    <div class="stat-box stat-box-unread">
-      <span class="stat-val" id="statUnreadCount">0</span>
-      <span class="stat-lbl">Unread Mails</span>
+  <!-- Connection Lost Banner (Appears immediately if Gmail / Outlook tab is closed) -->
+  <section id="connectionLostPanel" class="alert-box alert-error hidden" role="alert">
+    <div class="alert-content">
+      <strong class="alert-title">⚠️ Connection Lost</strong>
+      <p id="connectionLostReason" class="alert-desc">Mail tab was closed. Monitoring is interrupted.</p>
     </div>
-    <div class="stat-box">
-      <span class="stat-val" id="statTotalPages">0</span>
-      <span class="stat-lbl">Pages Caught</span>
+    <button type="button" id="reconnectNowBtn" class="btn btn-white">Reconnect</button>
+  </section>
+
+  <!-- Active Alarm Banner (Appears when paged) -->
+  <section id="activeAlarmPanel" class="alert-box alert-alarm hidden" role="alert">
+    <div class="alert-content">
+      <strong id="activeAlarmModeTitle" class="alert-title">🚨 You Are Being Paged</strong>
+      <p id="activeAlarmSubject" class="alert-subject"></p>
+      <p id="activeAlarmSender" class="alert-desc"></p>
     </div>
-    <div class="stat-box">
-      <span class="stat-val" id="statAvgAck">--</span>
-      <span class="stat-lbl">Avg Ack Time</span>
-    </div>
-    <div class="stat-box">
-      <span class="stat-val" id="statHeartbeat">Live</span>
-      <span class="stat-lbl">24/7 Watchdog</span>
+    <div class="alert-actions">
+      <button type="button" id="ackAlarmBtn" class="btn btn-white">Acknowledge &amp; Stop</button>
+      <button type="button" id="openMailTabBtn" class="btn btn-ghost-light">Open Mail</button>
     </div>
   </section>
 
-  <!-- 24/7 Connection Lost Error Popup Banner -->
-  <section id="connectionLostPanel" class="conn-lost-panel hidden" role="alert">
-    <div class="conn-lost-top">
-      <span class="conn-lost-icon">⚠️</span>
-      <div>
-        <strong class="conn-lost-title">24/7 CONNECTION LOST!</strong>
-        <p id="connectionLostReason" class="conn-lost-desc">
-          No active Outlook Web or Gmail tab detected. On-call monitoring is interrupted!
-        </p>
-      </div>
-    </div>
-    <button type="button" id="reconnectNowBtn" class="btn btn-reconnect">
-      ⚡ Reconnect &amp; Open Mailbox Now
-    </button>
-  </section>
-
-  <!-- Active Alarm Panel (visible when an incident alarm is ringing) -->
-  <section id="activeAlarmPanel" class="active-alarm-panel hidden" role="alert">
-    <div class="alarm-panel-header">
-      <div class="alarm-header-left">
-        <span class="alarm-pulse-dot"></span>
-        <strong id="activeAlarmModeTitle">🚨 VIBE ON-CALL PAGE ACTIVE</strong>
-      </div>
-      <div class="equalizer" aria-hidden="true">
-        <span></span><span></span><span></span><span></span><span></span>
-      </div>
-    </div>
-    <p id="activeAlarmSubject" class="alarm-subject"></p>
-    <p id="activeAlarmSender" class="alarm-sender"></p>
-    <div class="alarm-panel-actions">
-      <button type="button" id="ackAlarmBtn" class="btn btn-danger-solid">
-        🛑 Acknowledge &amp; Stop
-      </button>
-      <button type="button" id="snoozeAlarmBtn" class="btn btn-outline-light" title="Silence for 2 minutes then re-alert">
-        ⏱️ Snooze 2m
-      </button>
-      <button type="button" id="openMailTabBtn" class="btn btn-outline-light">
-        📬 Mail
-      </button>
-    </div>
-  </section>
-
-  <main class="app-main">
-    <!-- Hero Card: Away Mode (Continuous Alarm Until Acknowledged) -->
-    <section id="awayModeCard" class="away-card away-active">
-      <div class="away-card-top">
-        <div class="away-title-group">
-          <span class="away-icon" id="awayModeIcon">🌙</span>
-          <div>
-            <div class="away-title-line">
-              <h2 class="away-title">Away Mode</h2>
-              <span id="awayStatusBadge" class="away-badge">ON • CONTINUOUS</span>
-            </div>
-            <p class="away-subtitle" id="awaySubtitleText">
-              ON: Loops audio continuously until acknowledged • OFF (Normal): Rings 3 times only
-            </p>
-          </div>
-        </div>
-        <label class="toggle-switch toggle-purple" title="Turn Away Mode ON or OFF">
-          <input type="checkbox" id="awayModeToggle">
-          <span class="toggle-slider"></span>
-        </label>
-      </div>
-    </section>
-
-    <!-- Section 1: Smart Features ON / OFF Control Center -->
+  <main class="main">
+    <!-- Section 1: Mailbox & Essential Modes -->
     <section class="card">
-      <div class="card-header">
-        <h2 class="card-title">1. Smart Features (ON / OFF Controls)</h2>
-        <span class="pd-badge" id="activeFeaturesCountBadge">8 Active</span>
-      </div>
-
-      <div class="feature-toggles-list">
-        <div class="feature-row">
-          <div class="feature-info">
-            <span class="feature-name">🚨 Full-Screen Red Strobe Flash</span>
-            <span class="feature-desc">Flashes screen borders red/purple when paged</span>
-          </div>
-          <label class="toggle-switch toggle-sm">
-            <input type="checkbox" id="screenStrobeToggle" checked>
-            <span class="toggle-slider"></span>
-          </label>
-        </div>
-
-        <div class="feature-row">
-          <div class="feature-info">
-            <span class="feature-name">📈 Progressive Volume Boost (100%)</span>
-            <span class="feature-desc">Escalates alarm to max volume after 15s</span>
-          </div>
-          <label class="toggle-switch toggle-sm">
-            <input type="checkbox" id="escalateVolumeCheckbox" checked>
-            <span class="toggle-slider"></span>
-          </label>
-        </div>
-
-        <div class="feature-row">
-          <div class="feature-info">
-            <span class="feature-name">🗣️ AI Voice Incident Readout (TTS)</span>
-            <span class="feature-desc">Speaks incident subject &amp; sender out loud</span>
-          </div>
-          <label class="toggle-switch toggle-sm">
-            <input type="checkbox" id="voiceReadoutCheckbox">
-            <span class="toggle-slider"></span>
-          </label>
-        </div>
-
-        <div class="feature-row">
-          <div class="feature-info">
-            <span class="feature-name">🪟 Auto-Pop Browser Window to Front</span>
-            <span class="feature-desc">Focuses mail window immediately on page</span>
-          </div>
-          <label class="toggle-switch toggle-sm">
-            <input type="checkbox" id="autoPopWindowToggle" checked>
-            <span class="toggle-slider"></span>
-          </label>
-        </div>
-
-        <div class="feature-row">
-          <div class="feature-info">
-            <span class="feature-name">🎯 Auto-Click &amp; Open Paged Email</span>
-            <span class="feature-desc">Opens the matching email row automatically</span>
-          </div>
-          <label class="toggle-switch toggle-sm">
-            <input type="checkbox" id="autoOpenEmailToggle" checked>
-            <span class="toggle-slider"></span>
-          </label>
-        </div>
-
-        <div class="feature-row">
-          <div class="feature-info">
-            <span class="feature-name">🛡️ 24/7 Auto-Heal &amp; Reopen Mail Tab</span>
-            <span class="feature-desc">Reopens mailbox tab if accidentally closed</span>
-          </div>
-          <label class="toggle-switch toggle-sm">
-            <input type="checkbox" id="autoReconnectCheckbox">
-            <span class="toggle-slider"></span>
-          </label>
-        </div>
-
-        <div class="feature-row">
-          <div class="feature-info">
-            <span class="feature-name">🔔 24/7 Connection-Lost Alert &amp; Beep</span>
-            <span class="feature-desc">Warns immediately if mail tab disconnects</span>
-          </div>
-          <label class="toggle-switch toggle-sm">
-            <input type="checkbox" id="connLostAlertToggle" checked>
-            <span class="toggle-slider"></span>
-          </label>
-        </div>
-
-        <div class="feature-row">
-          <div class="feature-info">
-            <span class="feature-name">📋 Auto-Copy Incident to Clipboard</span>
-            <span class="feature-desc">Copies incident details for instant Slack paste</span>
-          </div>
-          <label class="toggle-switch toggle-sm">
-            <input type="checkbox" id="autoCopyIncidentToggle">
-            <span class="toggle-slider"></span>
-          </label>
-        </div>
-
-        <div class="feature-row">
-          <div class="feature-info">
-            <span class="feature-name">🖥️ OS Desktop Notification Popup</span>
-            <span class="feature-desc">Shows system notification over all apps</span>
-          </div>
-          <label class="toggle-switch toggle-sm">
-            <input type="checkbox" id="desktopNotifCheckbox" checked>
-            <span class="toggle-slider"></span>
-          </label>
-        </div>
-
-        <div class="feature-row">
-          <div class="feature-info">
-            <span class="feature-name">🔥 In-Page Flashing Alert Banner</span>
-            <span class="feature-desc">Shows alert bar inside Outlook / Gmail</span>
-          </div>
-          <label class="toggle-switch toggle-sm">
-            <input type="checkbox" id="inPageBannerCheckbox" checked>
-            <span class="toggle-slider"></span>
-          </label>
-        </div>
-      </div>
-    </section>
-
-    <!-- Section 2: Audio Studio (PagerDuty Official Audio + Custom Audio Dropbox) -->
-    <section class="card">
-      <div class="card-header">
-        <h2 class="card-title">2. Alarm Audio Studio</h2>
-        <span class="pd-badge">PagerDuty Audio Ready</span>
-      </div>
-
-      <div class="field-group">
-        <label for="soundTypeSelect" class="field-label">Select Alarm Sound</label>
-        <div class="sound-select-row">
-          <select id="soundTypeSelect" class="select-input">
-            <option value="pagerduty">📟 PagerDuty Official Alert (notification.mp3)</option>
-            <option value="custom">🎵 Custom Uploaded Audio (Dropbox)</option>
-            <option value="siren">🚨 Urgent Two-Tone Siren</option>
-            <option value="pager">📟 Classic Pager Beep</option>
-            <option value="chime">🔔 High-Priority Triad Chime</option>
-            <option value="radar">📡 Sonar / Radar Pulse</option>
-          </select>
-          <button type="button" id="previewSoundBtn" class="btn btn-secondary" title="Preview selected alarm sound">
-            🔊 Test
-          </button>
-          <button type="button" id="stopPreviewBtn" class="btn btn-ghost hidden" title="Stop preview">
-            ⏹
-          </button>
+      <div class="card-head">
+        <span class="card-label">Mailbox &amp; Unread Status</span>
+        <div class="unread-chip">
+          <span>Unread: <strong id="statUnreadCount">0</strong></span>
+          <button type="button" id="checkMailNowBtn" class="icon-btn" title="Refresh unread count">↻</button>
         </div>
       </div>
 
-      <!-- Custom Audio Drag & Drop Box -->
-      <div class="field-group">
-        <label class="field-label">Custom Audio Dropzone <span class="muted">(.mp3, .wav, .ogg, .m4a)</span></label>
-        <div id="audioDropzone" class="audio-dropzone" tabindex="0" role="button" aria-label="Upload custom alarm audio file">
-          <input type="file" id="customAudioInput" accept="audio/*" class="hidden">
-          <div class="dropzone-content">
-            <span class="dropzone-icon">📥</span>
-            <div>
-              <p class="dropzone-title">Drag &amp; Drop your own audio file here</p>
-              <p class="dropzone-sub">or <span class="dropzone-link">click to browse</span> from your computer</p>
-            </div>
-          </div>
-        </div>
-
-        <div id="customAudioBar" class="custom-audio-bar hidden">
-          <span class="custom-audio-name" id="customAudioNameLabel">🎵 custom.mp3</span>
-          <div class="custom-audio-actions">
-            <button type="button" id="playCustomAudioBtn" class="mini-btn" title="Play uploaded audio">▶️ Play</button>
-            <button type="button" id="removeCustomAudioBtn" class="mini-btn mini-btn-danger" title="Remove custom audio">✕</button>
-          </div>
-        </div>
-      </div>
-
-      <div class="field-group">
-        <div class="slider-header">
-          <label for="volumeSlider" class="field-label">Master Alarm Volume</label>
-          <span id="volumeValueLabel" class="volume-badge">90%</span>
-        </div>
-        <input type="range" id="volumeSlider" class="range-slider" min="10" max="100" step="5" value="90">
-      </div>
-    </section>
-
-    <!-- Section 3: 24/7 Mailbox Connection -->
-    <section class="card">
-      <div class="card-header">
-        <h2 class="card-title">3. 24/7 Mailbox Connection</h2>
-        <span id="connectionBadge" class="conn-badge conn-badge-warn">Checking...</span>
-      </div>
-
-      <div class="field-group">
-        <label for="monitoredEmailInput" class="field-label">Monitored On-Call Email</label>
+      <div class="row">
         <input
           type="email"
           id="monitoredEmailInput"
-          class="text-input"
-          placeholder="e.g. name@cibraniumlabs.com or @gmail.com"
+          class="input"
+          placeholder="Email address (e.g. name@gmail.com)"
           autocomplete="email"
         >
       </div>
 
-      <div class="field-group">
-        <div class="keyword-input-row">
-          <select id="mailProviderSelect" class="select-input">
-            <option value="auto">Auto-detect (Outlook / Gmail)</option>
-            <option value="outlook">Microsoft 365 Outlook Web</option>
-            <option value="outlook-live">Outlook.com / Hotmail</option>
-            <option value="gmail">Google Mail (Gmail)</option>
-          </select>
-          <button type="button" id="connectMailboxBtn" class="btn btn-primary">
-            🔗 Connect 24/7
-          </button>
-        </div>
-        <div class="telemetry-row">
-          <span id="connectionSubtext" class="helper-text">Checking active mailbox tabs...</span>
-          <span id="heartbeatTimeLabel" class="heartbeat-tag">Heartbeat: --</span>
-        </div>
+      <div class="row" style="margin-top: 6px;">
+        <select id="mailProviderSelect" class="select">
+          <option value="auto">Auto-detect (Gmail / Outlook)</option>
+          <option value="gmail">Gmail</option>
+          <option value="outlook">Outlook 365</option>
+          <option value="outlook-live">Outlook.com</option>
+        </select>
+        <button type="button" id="connectMailboxBtn" class="btn btn-primary">Open Mail</button>
       </div>
 
-      <!-- Checker Plus Style Live Unread Inbox Preview -->
-      <div class="unread-preview-box">
-        <div class="unread-preview-header">
-          <span class="unread-preview-title">📬 Live Unread Inbox (<span id="unreadPreviewCount">0</span>)</span>
-          <button type="button" id="checkMailNowBtn" class="mini-btn" title="Check inbox for unread emails now">
-            🔄 Check Now
-          </button>
+      <div class="divider"></div>
+
+      <!-- Only the 2 Essential Toggles -->
+      <div class="toggle-list">
+        <div class="toggle-item">
+          <div>
+            <div class="toggle-title">Away Mode (Continuous Alarm)</div>
+            <div id="awaySubtitleText" class="toggle-sub">OFF: Rings 3 times • ON: Loops until acknowledged</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="awayModeToggle">
+            <span class="slider"></span>
+          </label>
         </div>
-        <div id="unreadEmailsList" class="unread-emails-list">
-          <div class="history-empty">No unread emails detected.</div>
+
+        <div class="toggle-item">
+          <div>
+            <div class="toggle-title">Auto-Reopen Mail Tab if Closed</div>
+            <div class="toggle-sub">Keeps Gmail / Outlook connected 24/7</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="autoReconnectCheckbox" checked>
+            <span class="slider"></span>
+          </label>
         </div>
       </div>
     </section>
 
-    <!-- Section 4: Vibe On-Call Keywords -->
+    <!-- Section 2: Audio & Custom Dropzone -->
     <section class="card">
-      <div class="card-header">
-        <h2 class="card-title">4. Vibe On-Call Trigger Rules</h2>
-        <button type="button" id="resetKeywordsBtn" class="link-btn">Restore Preset</button>
+      <div class="card-head">
+        <span class="card-label">Alarm Audio</span>
+        <span id="volumeValueLabel" class="muted-label">90%</span>
       </div>
 
-      <div class="field-group">
-        <div class="keyword-input-row">
-          <input
-            type="text"
-            id="keywordInput"
-            class="text-input"
-            placeholder="Add keyword (e.g. vibe on call, cibranium labs)..."
-            autocomplete="off"
-          >
-          <button type="button" id="addKeywordBtn" class="btn btn-secondary">Add</button>
-        </div>
-        <div id="keywordsList" class="keywords-chips" aria-label="Configured keywords"></div>
-      </div>
-
-      <div class="field-group">
-        <select id="matchModeSelect" class="select-input">
-          <option value="smart">Smart Vibe On-Call Match (Recommended)</option>
-          <option value="all">Strict: Require ALL phrases above</option>
-          <option value="any">Broad: Match ANY single phrase above</option>
+      <div class="row">
+        <select id="soundTypeSelect" class="select">
+          <option value="pagerduty">PagerDuty Official Alert</option>
+          <option value="custom">Custom Uploaded Audio</option>
+          <option value="siren">Two-Tone Siren</option>
+          <option value="pager">Pager Beep</option>
+          <option value="chime">Priority Chime</option>
         </select>
+        <button type="button" id="previewSoundBtn" class="btn btn-secondary">Test</button>
+        <button type="button" id="stopPreviewBtn" class="btn btn-secondary hidden">Stop</button>
       </div>
 
-      <div class="field-group">
+      <input type="range" id="volumeSlider" class="range" min="10" max="100" step="5" value="90">
+
+      <!-- Clean Drag & Drop Custom Audio Box -->
+      <div id="audioDropzone" class="dropzone" tabindex="0" role="button">
+        <input type="file" id="customAudioInput" accept="audio/*" class="hidden">
+        <span>Drop custom audio file (<code>.mp3</code>, <code>.wav</code>) or <u>browse</u></span>
+      </div>
+
+      <div id="customAudioBar" class="custom-file-bar hidden">
+        <span id="customAudioNameLabel" class="custom-file-name">custom.mp3</span>
+        <div class="row-inline">
+          <button type="button" id="playCustomAudioBtn" class="text-btn">Play</button>
+          <button type="button" id="removeCustomAudioBtn" class="text-btn text-danger">Remove</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 3: Keywords & Test -->
+    <section class="card">
+      <div class="card-head">
+        <span class="card-label">Trigger Keywords</span>
+        <button type="button" id="resetKeywordsBtn" class="text-btn">Reset Default</button>
+      </div>
+
+      <div class="row">
         <input
           type="text"
-          id="senderFilterInput"
-          class="text-input"
-          placeholder="Optional sender filter (leave blank for any)"
+          id="keywordInput"
+          class="input"
+          placeholder="Add keyword and press Enter..."
           autocomplete="off"
         >
+        <button type="button" id="addKeywordBtn" class="btn btn-secondary">Add</button>
       </div>
 
-      <div class="checkbox-group">
-        <label class="checkbox-row">
-          <input type="checkbox" id="unreadOnlyCheckbox">
-          <span>Only trigger on unread emails</span>
-        </label>
-        <label class="checkbox-row">
-          <input type="checkbox" id="alertExistingCheckbox" checked>
-          <span>Alert on existing unread matches when mail tab opens</span>
-        </label>
-        <label class="checkbox-row">
-          <input type="checkbox" id="loopSoundCheckbox" checked>
-          <span>Loop sound even when Away Mode is off</span>
-        </label>
-      </div>
-    </section>
+      <div id="keywordsList" class="chips"></div>
 
-    <!-- Section 5: Test & Recent Pages -->
-    <section class="card">
-      <div class="card-header">
-        <h2 class="card-title">5. Live Test &amp; Incident Log</h2>
-        <button type="button" id="clearHistoryBtn" class="link-btn">Clear Log</button>
-      </div>
-
-      <button type="button" id="simulateIncidentBtn" class="btn btn-test-alarm">
-        🚨 Simulate Vibe On-Call Page Now
+      <button type="button" id="simulateIncidentBtn" class="btn btn-accent-full">
+        Test Incident Alarm
       </button>
-
-      <div id="historyContainer" class="history-list"></div>
     </section>
   </main>
-
-  <footer class="app-footer">
-    <span id="statusIndicator" class="status-text">24/7 Watchdog Active • Outlook Web &amp; Gmail</span>
-  </footer>
 
   <script src="popup.js"></script>
 </body>
