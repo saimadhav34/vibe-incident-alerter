@@ -1,6 +1,8 @@
 // Content Script for Vibe Incident Email Alerter v2.6 (Checker Plus Unread Monitor + Instant Keyword Trigger)
 (() => {
-  if (window.__vibeContentScriptLoaded) return;
+  if (typeof window.__vibeCleanup === 'function') {
+    try { window.__vibeCleanup(); } catch (_e) {}
+  }
   window.__vibeContentScriptLoaded = true;
 
   const DEFAULT_KEYWORDS = [
@@ -50,6 +52,8 @@
   const baselineKeyCounts = new Map();
   const baselineUnreadKeyCounts = new Map();
   const baselineRowKeys = new Set();
+  const alertedMatchKeys = new Set();
+  let lastMatchingUnreadCount = 0;
   let lastTriggerTimeMs = 0;
 
   let fallbackAudioEl = null;
@@ -213,11 +217,24 @@
   }
 
   function extractGmailRowData(row) {
-    // Strictly check Gmail's unread row class (.zE) or unread sender class (.zF) so Drafts/bold snippets never cause false unread counts
+    const subjectEl = row.querySelector('.bog, .y6 span[id], .y6');
+    const subject = subjectEl ? (subjectEl.textContent || '').trim() : '';
+
+    let isSubjectBold = false;
+    if (subjectEl && !row.classList.contains('yO')) {
+      try {
+        const fw = window.getComputedStyle(subjectEl).fontWeight;
+        isSubjectBold = Number(fw) >= 600 || fw === 'bold';
+      } catch (_e) {}
+    }
+
+    // Check Gmail's unread row class (.zE), unread sender (.zF), aria-label, or bold subject on non-read row
     const isUnread =
       row.classList.contains('zE') ||
       row.querySelector('.zF') !== null ||
-      Boolean(row.getAttribute('aria-label') && row.getAttribute('aria-label').toLowerCase().includes('unread'));
+      isSubjectBold ||
+      Boolean(row.getAttribute('aria-label') && row.getAttribute('aria-label').toLowerCase().includes('unread')) ||
+      row.querySelector('[aria-label*="unread" i]') !== null;
 
     const lastMsgEl = row.querySelector('[data-legacy-last-message-id], [data-message-id], [data-thread-id]');
     const msgId = lastMsgEl
@@ -229,7 +246,8 @@
         )
       : '';
     const threadCountEl = row.querySelector('.bx0, .lj');
-    const threadCount = threadCountEl ? (threadCountEl.textContent || '').trim() : '';
+    const yxText = (row.querySelector('td.yX')?.innerText || '').trim();
+    const threadCount = `${threadCountEl ? (threadCountEl.textContent || '').trim() : ''}|${yxText}`;
     const timeEl = row.querySelector('td.xW span[title], td.xW span');
     const timeStamp = timeEl ? (timeEl.getAttribute('title') || timeEl.textContent || '').trim() : '';
 
@@ -242,9 +260,6 @@
       if (emailAttr && !senderParts.includes(emailAttr)) senderParts.push(emailAttr);
     }
     const sender = senderParts.join(' ') || 'Sender';
-
-    const subjectEl = row.querySelector('.bog, .y6 span[id], .y6');
-    const subject = subjectEl ? (subjectEl.textContent || '').trim() : '';
 
     const snippetEl = row.querySelector('.y2');
     const snippet = snippetEl ? (snippetEl.textContent || '').replace(/^\s*-\s*/, '').trim() : '';
@@ -354,27 +369,19 @@
       return { matched: false, matchedKeywords: [] };
     }
 
-    const senderFilterRaw = normalizeForMatch(settings.senderFilter || '');
-    if (senderFilterRaw.length > 0) {
-      const senderTokens = (settings.senderFilter || '')
-        .split(',')
-        .map((s) => normalizeForMatch(s))
-        .filter(Boolean);
-      const haystackSender = normalizeForMatch(`${emailData.sender} ${emailData.fullText}`);
-      const senderMatches = senderTokens.some((token) => haystackSender.includes(token));
-      if (!senderMatches) {
-        return { matched: false, matchedKeywords: [] };
-      }
-    }
-
     const normalizedHaystack = normalizeForMatch(
       `${emailData.subject} ${emailData.sender} ${emailData.snippet} ${emailData.fullText}`
     );
+    const compactHaystack = normalizedHaystack.replace(/\s+/g, '');
 
     const matchedKeywords = [];
     for (let i = 0; i < activeKeywords.length; i++) {
       const normKw = activeKeywords[i];
-      if (normalizedHaystack.includes(normKw)) {
+      const compactKw = normKw.replace(/\s+/g, '');
+      if (
+        normalizedHaystack.includes(normKw) ||
+        (compactKw.length >= 4 && compactHaystack.includes(compactKw))
+      ) {
         matchedKeywords.push(rawKeywords[i] || normKw);
       }
     }
@@ -518,32 +525,28 @@
     lastCandidateCount = elements.length;
     if (elements.length === 0) return false;
 
-    const tempCounts = new Map();
-    const tempUnreadCounts = new Map();
     let unreadRowsInView = 0;
+    let matchingUnread = 0;
 
-    for (const el of elements) {
+    for (let i = 0; i < Math.min(elements.length, 25); i++) {
+      const el = elements[i];
       seenDomElements.add(el);
       const emailData = provider === 'Gmail' ? extractGmailRowData(el) : extractOutlookRowData(el);
       const key = computeContentKey(provider, el, emailData);
       baselineRowKeys.add(key);
-      tempCounts.set(key, (tempCounts.get(key) || 0) + 1);
       if (emailData.isUnread) {
         unreadRowsInView++;
-        tempUnreadCounts.set(key, (tempUnreadCounts.get(key) || 0) + 1);
+        if (i < 12) {
+          const { matched } = evaluateEmailMatch(emailData, currentSettings);
+          if (matched) {
+            matchingUnread++;
+            alertedMatchKeys.add(key);
+          }
+        }
       }
     }
 
-    baselineKeyCounts.clear();
-    for (const [k, cnt] of tempCounts.entries()) {
-      baselineKeyCounts.set(k, cnt);
-    }
-
-    baselineUnreadKeyCounts.clear();
-    for (const [k, cnt] of tempUnreadCounts.entries()) {
-      baselineUnreadKeyCounts.set(k, cnt);
-    }
-
+    lastMatchingUnreadCount = matchingUnread;
     lastDetectedUnreadCount = extractExactUnreadCount(provider, unreadRowsInView);
     return true;
   }
@@ -569,84 +572,52 @@
       if (elements.length === 0) return;
 
       let unreadRowsInView = 0;
-      for (let j = 0; j < Math.min(elements.length, 25); j++) {
-        const d = provider === 'Gmail' ? extractGmailRowData(elements[j]) : extractOutlookRowData(elements[j]);
-        if (d.isUnread) unreadRowsInView++;
-      }
-      const currentUnreadCount = extractExactUnreadCount(provider, unreadRowsInView);
-      const unreadCountIncreased =
-        lastDetectedUnreadCount !== null && currentUnreadCount > lastDetectedUnreadCount;
-      lastDetectedUnreadCount = currentUnreadCount;
-
-      const currentScanKeyCounts = new Map();
-      const currentScanUnreadKeyCounts = new Map();
+      let currentMatchingUnreadCount = 0;
+      let firstUnreadMatched = null;
       let triggeredMatch = null;
 
-      for (let i = 0; i < elements.length; i++) {
+      for (let i = 0; i < Math.min(elements.length, 25); i++) {
         const el = elements[i];
         const emailData = provider === 'Gmail' ? extractGmailRowData(el) : extractOutlookRowData(el);
         if (!emailData.subject && !emailData.fullText.trim()) continue;
 
-        const key = computeContentKey(provider, el, emailData);
-        const newCountForThisKey = (currentScanKeyCounts.get(key) || 0) + 1;
-        currentScanKeyCounts.set(key, newCountForThisKey);
-
-        const newUnreadForThisKey = emailData.isUnread
-          ? (currentScanUnreadKeyCounts.get(key) || 0) + 1
-          : (currentScanUnreadKeyCounts.get(key) || 0);
         if (emailData.isUnread) {
-          currentScanUnreadKeyCounts.set(key, newUnreadForThisKey);
+          unreadRowsInView++;
         }
 
         const isToast = el.getAttribute('role') === 'alert';
-        const isInTopInboxZone = i < 8 || isToast;
+        const isInTopInboxZone = i < 12 || isToast;
+        if (!isInTopInboxZone) continue;
 
-        if (!isInTopInboxZone) {
-          seenDomElements.add(el);
-          baselineRowKeys.add(key);
-          continue;
-        }
-
-        const wasElementAlreadySeen = seenDomElements.has(el);
-        seenDomElements.add(el);
-
-        const prevKnownCount = baselineKeyCounts.get(key) || 0;
-        const prevKnownUnreadCount = baselineUnreadKeyCounts.get(key) || 0;
-
-        // Trigger whenever:
-        // 1. An unread email with this key has more unread instances than were in the inbox on the previous scan (handles repeated emails from the same sender with the same keywords!)
-        // 2. Total copies of this email row in the inbox increased
-        // 3. A brand-new message ID / thread count / timestamp key appeared
-        // 4. Total inbox unread count jumped and the top row (i <= 1) is unread
-        const isNewUnreadInstance = emailData.isUnread && newUnreadForThisKey > prevKnownUnreadCount;
-        const isAdditionalCopyOfSameEmail = newCountForThisKey > prevKnownCount && (!wasElementAlreadySeen || emailData.isUnread);
-        const isBrandNewKey = !baselineRowKeys.has(key);
-        const isTopRowOnUnreadJump = unreadCountIncreased && i <= 1 && emailData.isUnread;
-
-        if (!isNewUnreadInstance && !isAdditionalCopyOfSameEmail && !isBrandNewKey && !isTopRowOnUnreadJump) {
-          continue;
-        }
-
-        baselineRowKeys.add(key);
-
+        const key = computeContentKey(provider, el, emailData);
         const { matched, matchedKeywords } = evaluateEmailMatch(emailData, currentSettings);
-        if (matched && !triggeredMatch) {
-          triggeredMatch = {
-            emailData,
-            matchedKeywords
-          };
+
+        if (matched && (emailData.isUnread || isToast)) {
+          currentMatchingUnreadCount++;
+          if (!firstUnreadMatched) {
+            firstUnreadMatched = { emailData, matchedKeywords, key };
+          }
+          // Trigger if this unread matching email's key hasn't alerted yet!
+          if (!alertedMatchKeys.has(key) && !triggeredMatch) {
+            triggeredMatch = { emailData, matchedKeywords, key };
+          }
         }
       }
 
-      // Sync baseline counts to the current visible inbox state so once an email is read or deleted, the next identical email from the same sender will always trigger!
-      baselineKeyCounts.clear();
-      for (const [k, cnt] of currentScanKeyCounts.entries()) {
-        baselineKeyCounts.set(k, cnt);
+      // Also trigger if the number of unread matching emails in the top of the inbox increased (e.g. 0 -> 1 or 1 -> 2, even if sender/subject/snippet are 100% identical!)
+      if (!triggeredMatch && currentMatchingUnreadCount > lastMatchingUnreadCount && firstUnreadMatched) {
+        triggeredMatch = firstUnreadMatched;
       }
-      baselineUnreadKeyCounts.clear();
-      for (const [k, cnt] of currentScanUnreadKeyCounts.entries()) {
-        baselineUnreadKeyCounts.set(k, cnt);
+
+      // When all matching emails are read or deleted (count drops to 0), clear alertedMatchKeys so the very next identical email triggers again!
+      if (currentMatchingUnreadCount === 0) {
+        alertedMatchKeys.clear();
+      } else if (triggeredMatch && triggeredMatch.key) {
+        alertedMatchKeys.add(triggeredMatch.key);
       }
+
+      lastMatchingUnreadCount = currentMatchingUnreadCount;
+      lastDetectedUnreadCount = extractExactUnreadCount(provider, unreadRowsInView);
 
       // Send updated unread count to service worker so badge stays live
       sendHeartbeatPing();
@@ -916,24 +887,35 @@
       const waitForInboxAndArm = () => {
         const foundAny = captureBaselineSnapshot();
         if (foundAny) {
-          setTimeout(() => {
-            captureBaselineSnapshot();
-            isBaselineReady = true;
-            sendHeartbeatPing();
-          }, 2200);
+          isBaselineReady = true;
+          sendHeartbeatPing();
         } else {
-          setTimeout(waitForInboxAndArm, 400);
+          setTimeout(waitForInboxAndArm, 350);
         }
       };
       waitForInboxAndArm();
 
       const observer = new MutationObserver(() => {
+        if (!chrome.runtime?.id) {
+          if (typeof window.__vibeCleanup === 'function') window.__vibeCleanup();
+          return;
+        }
         if (!isBaselineReady) {
-          captureBaselineSnapshot();
+          if (captureBaselineSnapshot()) {
+            isBaselineReady = true;
+          }
         } else {
           scheduleDebouncedScan();
         }
       });
+
+      window.__vibeCleanup = () => {
+        try { observer.disconnect(); } catch (_e) {}
+        if (heartbeatIntervalId) clearInterval(heartbeatIntervalId);
+        if (pollScanIntervalId) clearInterval(pollScanIntervalId);
+        if (pendingScanTimer) clearTimeout(pendingScanTimer);
+        window.__vibeContentScriptLoaded = false;
+      };
 
       if (document.body) {
         observer.observe(document.body, {
