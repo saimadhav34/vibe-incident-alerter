@@ -51,11 +51,7 @@
     <!-- Section 1: Mailbox & Essential Modes -->
     <section class="card">
       <div class="card-head">
-        <span class="card-label">Mailbox &amp; Unread Status</span>
-        <div class="unread-chip">
-          <span>Unread: <strong id="statUnreadCount">0</strong></span>
-          <button type="button" id="checkMailNowBtn" class="icon-btn" title="Refresh unread count">↻</button>
-        </div>
+        <span class="card-label">Mailbox Connection</span>
       </div>
 
       <div class="row">
@@ -96,7 +92,7 @@
         <div class="toggle-item">
           <div>
             <div class="toggle-title">Auto-Reopen Mail Tab if Closed</div>
-            <div class="toggle-sub">Keeps Gmail / Outlook connected 24/7</div>
+            <div class="toggle-sub">Reopens Gmail / Outlook automatically if closed</div>
           </div>
           <label class="switch">
             <input type="checkbox" id="autoReconnectCheckbox" checked>
@@ -142,19 +138,44 @@
       </div>
     </section>
 
-    <!-- Section 3: Keywords & Test -->
+    <!-- Section 3: Keyword Options & Test -->
     <section class="card">
       <div class="card-head">
         <span class="card-label">Trigger Keywords</span>
         <button type="button" id="resetKeywordsBtn" class="text-btn">Reset Default</button>
       </div>
 
-      <div class="row">
+      <!-- Match Mode Selector -->
+      <div class="row" style="margin-bottom: 8px;">
+        <select id="matchModeSelect" class="select">
+          <option value="any">Trigger if email contains ANY selected keyword</option>
+          <option value="all">Trigger only if email contains ALL selected keywords</option>
+        </select>
+      </div>
+
+      <!-- Preset Keyword Checkboxes -->
+      <div class="preset-keywords">
+        <label class="kw-check-item">
+          <input type="checkbox" class="preset-kw-checkbox" value="vibe on call" checked>
+          <span>vibe on call</span>
+        </label>
+        <label class="kw-check-item">
+          <input type="checkbox" class="preset-kw-checkbox" value="you are being paged" checked>
+          <span>you are being paged</span>
+        </label>
+        <label class="kw-check-item">
+          <input type="checkbox" class="preset-kw-checkbox" value="cibranium labs" checked>
+          <span>cibranium labs</span>
+        </label>
+      </div>
+
+      <!-- Add Custom Keyword -->
+      <div class="row" style="margin-top: 8px;">
         <input
           type="text"
           id="keywordInput"
           class="input"
-          placeholder="Add keyword and press Enter..."
+          placeholder="Add custom keyword..."
           autocomplete="off"
         >
         <button type="button" id="addKeywordBtn" class="btn btn-secondary">Add</button>
