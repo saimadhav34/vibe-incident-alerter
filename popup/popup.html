@@ -146,10 +146,12 @@
       </div>
 
       <!-- Match Mode Selector -->
-      <div class="row" style="margin-bottom: 8px;">
+      <div class="field-group" style="margin-bottom: 8px;">
+        <label for="matchModeSelect" class="sub-label">Match Mode</label>
         <select id="matchModeSelect" class="select">
-          <option value="any">Trigger if email contains ANY selected keyword</option>
-          <option value="all">Trigger only if email contains ALL selected keywords</option>
+          <option value="smart">Smart Match (Any keyword in Subject / Body / Sender)</option>
+          <option value="any">Match ANY Selected Keyword (1 or more)</option>
+          <option value="all">Match ALL Selected Keywords Together</option>
         </select>
       </div>
 
