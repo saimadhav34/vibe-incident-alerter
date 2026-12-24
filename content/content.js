@@ -1,5 +1,7 @@
-// Content Script for Vibe Incident Email Alerter v2.4 (Chrome & Edge)
-// Hover-proof, click-proof, refresh-proof: strictly triggers ONLY when a new matching email arrives.
+// Content Script for Vibe Incident Email Alerter v2.5 (Chrome & Edge)
+// Uses v2.2's proven row selectors + Baseline Snapshot & Occurrence Counting:
+// - Never triggers when opening, refreshing, hovering, or clicking existing emails.
+// - Always triggers immediately when a new matching email arrives in the inbox.
 (() => {
   if (window.__vibeContentScriptLoaded) return;
   window.__vibeContentScriptLoaded = true;
@@ -18,7 +20,7 @@
     keywords: DEFAULT_KEYWORDS,
     matchMode: 'smart',
     senderFilter: '',
-    unreadOnly: true,
+    unreadOnly: false,
     alertOnExistingUnread: false,
     loopSound: true,
     soundType: 'pagerduty',
@@ -37,20 +39,23 @@
 
   let currentSettings = { ...DEFAULT_SETTINGS };
   let currentAlarmState = { active: false, incident: null };
-  let isBaselineEstablished = false;
-  let baselineSettleTimer = null;
+  let isBaselineReady = false;
   let scanInProgress = false;
   let pendingScanTimer = null;
   let lastMatchedElement = null;
   let heartbeatIntervalId = null;
   let pollScanIntervalId = null;
+  let lastCandidateCount = 0;
 
-  // 1. Track live DOM row elements (element -> { wasUnread, key }) so hovering or clicking a row never looks like a new email
-  const trackedDomRows = new WeakMap();
-  // 2. Track stable email keys across page refreshes so opening or refreshing mail never triggers on old emails
-  let knownEmailKeys = new Set();
-  // 3. Cooldown map so the same incoming email never double-fires within 12 seconds
-  const recentTriggerTimestamps = new Map();
+  // Baseline tracking (in-memory for this tab session):
+  // 1) seenDomElements: every DOM element that existed during initial load or has already been evaluated
+  const seenDomElements = new WeakSet();
+  // 2) baselineKeyCounts: key -> count of matching rows with that key already seen
+  const baselineKeyCounts = new Map();
+  // 3) baselineRowKeys: set of all row keys seen so far
+  const baselineRowKeys = new Set();
+  // 4) lastTriggerTime: cooldown so a single arriving email doesn't fire multiple times in the same 6s window
+  let lastTriggerTimeMs = 0;
 
   let fallbackAudioEl = null;
   let fallbackAudioCtx = null;
@@ -61,7 +66,7 @@
     if (host.includes('mail.google.com')) {
       return 'Gmail';
     }
-    if (host.includes('outlook.')) {
+    if (host.includes('outlook.') || host.includes('office.com') || host.includes('cloud.microsoft') || host.includes('live.com')) {
       return 'Outlook Web';
     }
     return 'Webmail';
@@ -127,6 +132,7 @@
           detectedEmail,
           online: health.ok,
           errorReason: health.reason,
+          inboxRowCount: lastCandidateCount,
           url: window.location.href,
           title: document.title,
           timestamp: Date.now()
@@ -143,45 +149,49 @@
     );
   }
 
-  // Hover-proof & click-proof stable key for an inbox row
-  function computeStableEmailKey(provider, row, emailData) {
+  // Proven row selectors from v2.2 (excluding the reading pane so clicking an old email never triggers!)
+  function collectCandidateElements(provider) {
     if (provider === 'Gmail') {
-      const msgNode = row.querySelector('[data-legacy-last-message-id], [data-message-id], [data-thread-id], [data-legacy-thread-id]');
-      const msgId = msgNode
-        ? (
-            msgNode.getAttribute('data-legacy-last-message-id') ||
-            msgNode.getAttribute('data-message-id') ||
-            msgNode.getAttribute('data-thread-id') ||
-            msgNode.getAttribute('data-legacy-thread-id') ||
-            ''
-          )
-        : (row.id || '');
-      const threadCount = (row.querySelector('.lj, .bx0')?.textContent || '1').trim();
-      return `gmail|${msgId}|${threadCount}|${normalizeForMatch(emailData.subject).slice(0, 80)}`;
+      return Array.from(
+        document.querySelectorAll('tr.zA, [role="main"] tr[role="row"]')
+      ).filter(el => !isOwnExtensionElement(el));
     }
 
-    // Outlook Web: use data-convid (or row id) + normalized sender + subject (never hover-dependent timestamps or Unread prefixes)
-    const convNode = row.closest('[data-convid]') || row.querySelector('[data-convid]') || row;
-    const convId =
-      convNode.getAttribute('data-convid') ||
-      convNode.getAttribute('id') ||
-      '';
-    const cleanSender = normalizeForMatch(emailData.sender).replace(/^unread\s+/, '').slice(0, 45);
-    const cleanSubject = normalizeForMatch(emailData.subject).replace(/^unread\s+/, '').slice(0, 85);
-    return `outlook|${convId}|${cleanSender}|${cleanSubject}`;
-  }
+    // Outlook Web (Office 365, Live, Cloud Microsoft) — all inbox row structures + live incoming toast alerts
+    const selector = [
+      'div[data-convid]',
+      '[role="option"]',
+      '[role="listitem"]',
+      '[role="row"]',
+      '[id^="AQAA"]',
+      '[role="alert"]'
+    ].join(', ');
 
-  async function persistKnownEmailKeys() {
-    try {
-      const arr = Array.from(knownEmailKeys).slice(-400);
-      await chrome.storage.local.set({ seenEmailIds: arr });
-    } catch (_e) {}
+    const rawEls = Array.from(document.querySelectorAll(selector)).filter(el => {
+      if (isOwnExtensionElement(el)) return false;
+      // Exclude reading pane containers so clicking an email to read it never triggers
+      if (el.closest('[role="region"][aria-label*="Reading Pane" i], #UniqueMessageBody, [aria-label*="Message body" i]')) {
+        return false;
+      }
+      const txt = (el.innerText || el.getAttribute('aria-label') || '').trim();
+      return txt.length >= 6;
+    });
+
+    // Deduplicate nested elements (if both div[data-convid] and a child [role="option"] matched, keep the outer row)
+    const deduped = [];
+    for (const el of rawEls) {
+      const hasParentInList = rawEls.some(other => other !== el && other.contains(el));
+      if (!hasParentInList) {
+        deduped.push(el);
+      }
+    }
+    return deduped;
   }
 
   function extractGmailRowData(row) {
     const isUnread =
       row.classList.contains('zE') ||
-      row.querySelector('.zF') !== null ||
+      row.querySelector('.zF, b') !== null ||
       Boolean(row.getAttribute('aria-label') && row.getAttribute('aria-label').toLowerCase().includes('unread'));
 
     const senderNodes = row.querySelectorAll('.yW [email], .zF, .yX span[email], .yW span');
@@ -218,9 +228,21 @@
     const combinedAria = `${ariaLabel} ${childAria}`;
     const ariaLower = combinedAria.toLowerCase();
 
+    const isToast = row.getAttribute('role') === 'alert';
+
+    let hasBoldText = false;
+    try {
+      const firstSpan = row.querySelector('span, div');
+      if (firstSpan) {
+        const fw = window.getComputedStyle(firstSpan).fontWeight;
+        hasBoldText = Number(fw) >= 600 || fw === 'bold';
+      }
+    } catch (_e) {}
+
     const isUnread =
-      ariaLower.startsWith('unread') ||
-      ariaLower.includes(' unread ') ||
+      isToast ||
+      ariaLower.includes('unread') ||
+      hasBoldText ||
       row.querySelector('[title*="Unread" i], [aria-label*="Unread" i], [class*="unread" i]') !== null;
 
     const senderEl = row.querySelector('[title*="@"], [data-testid*="sender" i], span[title]');
@@ -261,26 +283,18 @@
     };
   }
 
-  // Collect deduplicated inbox list rows only (never reading pane or nested children)
-  function collectInboxRowElements(provider) {
-    if (provider === 'Gmail') {
-      return Array.from(document.querySelectorAll('tr.zA')).filter(el => !isOwnExtensionElement(el));
-    }
-
-    // Prefer div[data-convid] if present; otherwise top-level [role="option"][aria-label] / [role="listitem"][aria-label]
-    const convRows = Array.from(document.querySelectorAll('div[data-convid]')).filter(el => !isOwnExtensionElement(el));
-    if (convRows.length > 0) {
-      return convRows;
-    }
-
-    const fallbackRows = Array.from(
-      document.querySelectorAll('[role="option"][aria-label], [role="listitem"][aria-label]')
-    ).filter(el => {
-      if (isOwnExtensionElement(el)) return false;
-      const txt = (el.innerText || el.getAttribute('aria-label') || '').trim();
-      return txt.length >= 6;
-    });
-    return fallbackRows;
+  // Compute a content key for an email row (ignoring "unread" prefix or hover icons)
+  function computeContentKey(provider, el, emailData) {
+    const domId =
+      el.getAttribute('data-convid') ||
+      el.getAttribute('data-legacy-last-message-id') ||
+      el.getAttribute('data-message-id') ||
+      el.getAttribute('id') ||
+      '';
+    const normSender = normalizeForMatch(emailData.sender).replace(/^unread\s+/, '').slice(0, 40);
+    const normSubj = normalizeForMatch(emailData.subject).replace(/^unread\s+/, '').slice(0, 80);
+    const normSnip = normalizeForMatch(emailData.snippet).replace(/^unread\s+/, '').slice(0, 60);
+    return `${provider}|${domId}|${normSender}|${normSubj}|${normSnip}`;
   }
 
   function evaluateEmailMatch(emailData, settings) {
@@ -395,39 +409,28 @@
     }
   }
 
-  // Silently record all currently visible inbox rows into trackedDomRows and knownEmailKeys
-  // Wait until inbox rows actually render + 1.5s settle before enabling live new-mail triggers!
-  function recordExistingInboxAsBaseline() {
+  // Snapshot all existing rows on initial page load so opening/refreshing mail NEVER triggers an alarm!
+  function captureBaselineSnapshot() {
     const provider = detectProvider();
-    const rows = collectInboxRowElements(provider);
-    if (rows.length === 0) {
-      return false;
+    const elements = collectCandidateElements(provider);
+    lastCandidateCount = elements.length;
+    if (elements.length === 0) return false;
+
+    const tempCounts = new Map();
+    for (const el of elements) {
+      seenDomElements.add(el);
+      const emailData = provider === 'Gmail' ? extractGmailRowData(el) : extractOutlookRowData(el);
+      const key = computeContentKey(provider, el, emailData);
+      baselineRowKeys.add(key);
+      tempCounts.set(key, (tempCounts.get(key) || 0) + 1);
     }
 
-    for (const row of rows) {
-      const emailData = provider === 'Gmail' ? extractGmailRowData(row) : extractOutlookRowData(row);
-      const key = computeStableEmailKey(provider, row, emailData);
-      trackedDomRows.set(row, { wasUnread: emailData.isUnread, key });
-      knownEmailKeys.add(key);
+    for (const [k, cnt] of tempCounts.entries()) {
+      const prev = baselineKeyCounts.get(k) || 0;
+      if (cnt > prev) {
+        baselineKeyCounts.set(k, cnt);
+      }
     }
-
-    persistKnownEmailKeys();
-
-    if (!isBaselineEstablished && baselineSettleTimer === null) {
-      baselineSettleTimer = setTimeout(() => {
-        // Snapshot one more time after initial render burst settles, then arm live detection!
-        const latestRows = collectInboxRowElements(provider);
-        for (const r of latestRows) {
-          const d = provider === 'Gmail' ? extractGmailRowData(r) : extractOutlookRowData(r);
-          const k = computeStableEmailKey(provider, r, d);
-          trackedDomRows.set(r, { wasUnread: d.isUnread, key: k });
-          knownEmailKeys.add(k);
-        }
-        persistKnownEmailKeys();
-        isBaselineEstablished = true;
-      }, 1500);
-    }
-
     return true;
   }
 
@@ -442,80 +445,84 @@
         await chrome.storage.local.set({ detectedAccountEmail: detectedEmail });
       }
 
-      const allRows = collectInboxRowElements(provider);
-      if (allRows.length === 0) {
+      // If baseline isn't ready yet, silently snapshot current inbox rows and wait until settled
+      if (!isBaselineReady) {
+        captureBaselineSnapshot();
         return;
       }
 
-      // Never trigger before initial inbox rows have loaded and settled as baseline!
-      if (!isBaselineEstablished) {
-        recordExistingInboxAsBaseline();
-        return;
-      }
+      const elements = collectCandidateElements(provider);
+      lastCandidateCount = elements.length;
+      if (elements.length === 0) return;
 
-      // Silently record any older rows below the top 3 (e.g. when user scrolls down)
-      for (let idx = 3; idx < allRows.length; idx++) {
-        const r = allRows[idx];
-        const d = provider === 'Gmail' ? extractGmailRowData(r) : extractOutlookRowData(r);
-        const k = computeStableEmailKey(provider, r, d);
-        trackedDomRows.set(r, { wasUnread: d.isUnread, key: k });
-        knownEmailKeys.add(k);
-      }
+      // Count occurrences of each contentKey in this scan and check for brand-new matching rows at the top of the inbox!
+      const currentScanKeyCounts = new Map();
+      let triggeredMatch = null;
 
-      // Check ONLY the top 3 inbox slots where newly arriving emails land!
-      const topRows = allRows.slice(0, 3);
-      for (let i = 0; i < topRows.length; i++) {
-        const el = topRows[i];
+      // Inspect rows (only top 6 rows or [role="alert"] toasts can trigger a new-mail alarm;
+      // rows below index 5 are silently added to baseline so scrolling down never triggers on old emails!)
+      for (let i = 0; i < elements.length; i++) {
+        const el = elements[i];
         const emailData = provider === 'Gmail' ? extractGmailRowData(el) : extractOutlookRowData(el);
         if (!emailData.subject && !emailData.fullText.trim()) continue;
 
-        const key = computeStableEmailKey(provider, el, emailData);
-        const prevTracked = trackedDomRows.get(el);
+        const key = computeContentKey(provider, el, emailData);
+        const newCountForThisKey = (currentScanKeyCounts.get(key) || 0) + 1;
+        currentScanKeyCounts.set(key, newCountForThisKey);
 
-        // Update tracked DOM state for this element
-        trackedDomRows.set(el, { wasUnread: emailData.isUnread, key });
+        const isToast = el.getAttribute('role') === 'alert';
+        const isInTopInboxZone = i < 6 || isToast;
 
-        // Case 1: This exact DOM element was already in the inbox and did NOT just become unread
-        if (prevTracked && prevTracked.key === key && !(emailData.isUnread && !prevTracked.wasUnread)) {
+        if (!isInTopInboxZone) {
+          seenDomElements.add(el);
+          baselineRowKeys.add(key);
+          const prevMax = baselineKeyCounts.get(key) || 0;
+          if (newCountForThisKey > prevMax) {
+            baselineKeyCounts.set(key, newCountForThisKey);
+          }
           continue;
         }
 
-        // Case 2: This email's stable key was already in knownEmailKeys and it didn't transition Read -> Unread
-        if (knownEmailKeys.has(key) && !(prevTracked && emailData.isUnread && !prevTracked.wasUnread)) {
+        const wasElementAlreadySeen = seenDomElements.has(el);
+        seenDomElements.add(el);
+
+        const prevKnownCount = baselineKeyCounts.get(key) || 0;
+        const isBrandNewKey = !baselineRowKeys.has(key);
+        const isAdditionalCopyOfSameEmail = newCountForThisKey > prevKnownCount && !wasElementAlreadySeen;
+
+        // If this row was neither a brand-new email key nor an additional newly arrived email with the same text, skip it!
+        if (!isBrandNewKey && !isAdditionalCopyOfSameEmail) {
           continue;
         }
 
-        // Case 3: Newly arriving email must be Unread (or at slot 0 if just delivered)
-        if (!emailData.isUnread && i > 0) {
-          knownEmailKeys.add(key);
-          continue;
-        }
-
-        // Record key immediately so it only triggers ONCE
-        knownEmailKeys.add(key);
-        await persistKnownEmailKeys();
-
-        // Cooldown check (prevent double-trigger if DOM re-renders the new row 200ms later)
-        const lastTrig = recentTriggerTimestamps.get(key) || 0;
-        if (Date.now() - lastTrig < 12000) {
-          continue;
+        // Record into baseline immediately so it only fires ONCE
+        baselineRowKeys.add(key);
+        if (newCountForThisKey > prevKnownCount) {
+          baselineKeyCounts.set(key, newCountForThisKey);
+        } else {
+          baselineKeyCounts.set(key, prevKnownCount + 1);
         }
 
         const { matched, matchedKeywords } = evaluateEmailMatch(emailData, currentSettings);
-        if (!matched) {
-          continue;
+        if (matched && !triggeredMatch) {
+          triggeredMatch = {
+            emailData,
+            matchedKeywords
+          };
         }
+      }
 
-        recentTriggerTimestamps.set(key, Date.now());
+      if (triggeredMatch && Date.now() - lastTriggerTimeMs > 5000) {
+        lastTriggerTimeMs = Date.now();
         const uniqueIncidentId = `vibe-${Date.now()}`;
 
-        await markElementHighlighted(emailData.element);
+        await markElementHighlighted(triggeredMatch.emailData.element);
 
         if (currentSettings.autoCopyIncident) {
           await copyIncidentToClipboard({
-            subject: emailData.subject,
-            sender: emailData.sender,
-            snippet: emailData.snippet,
+            subject: triggeredMatch.emailData.subject,
+            sender: triggeredMatch.emailData.sender,
+            snippet: triggeredMatch.emailData.snippet,
             provider,
             detectedAt: new Date().toISOString()
           });
@@ -526,12 +533,12 @@
             type: 'INCIDENT_DETECTED',
             payload: {
               id: uniqueIncidentId,
-              subject: emailData.subject,
-              sender: emailData.sender,
-              snippet: emailData.snippet,
+              subject: triggeredMatch.emailData.subject,
+              sender: triggeredMatch.emailData.sender,
+              snippet: triggeredMatch.emailData.snippet,
               provider,
               accountEmail: detectedEmail || currentSettings.monitoredEmail || '',
-              matchedKeywords
+              matchedKeywords: triggeredMatch.matchedKeywords
             }
           });
 
@@ -549,8 +556,6 @@
             Boolean(currentSettings.awayMode)
           );
         }
-
-        break;
       }
     } catch (err) {
       console.error('Error during inbox scan:', err);
@@ -564,7 +569,7 @@
     pendingScanTimer = setTimeout(async () => {
       pendingScanTimer = null;
       await scanInboxBatched();
-    }, 350);
+    }, 300);
   }
 
   function startFallbackAudio(soundType, volume, loop) {
@@ -763,22 +768,31 @@
 
   async function initContentMonitor() {
     try {
-      const stored = await chrome.storage.local.get(['settings', 'alarmState', 'seenEmailIds']);
+      const stored = await chrome.storage.local.get(['settings', 'alarmState']);
 
       if (stored.settings) {
         currentSettings = { ...DEFAULT_SETTINGS, ...stored.settings };
       }
-      if (Array.isArray(stored.seenEmailIds)) {
-        knownEmailKeys = new Set(stored.seenEmailIds);
-      }
 
-      // Try recording baseline immediately; if inbox rows are still loading, the MutationObserver and poll loop
-      // will wait until rows appear and settle for 1.5s before setting isBaselineEstablished = true!
-      recordExistingInboxAsBaseline();
+      // Establish baseline of existing inbox emails:
+      // Poll every 400ms until inbox rows appear, then snapshot for 2.5s before arming live alerts!
+      const waitForInboxAndArm = () => {
+        const foundAny = captureBaselineSnapshot();
+        if (foundAny) {
+          setTimeout(() => {
+            captureBaselineSnapshot();
+            isBaselineReady = true;
+            sendHeartbeatPing();
+          }, 2200);
+        } else {
+          setTimeout(waitForInboxAndArm, 400);
+        }
+      };
+      waitForInboxAndArm();
 
       const observer = new MutationObserver(() => {
-        if (!isBaselineEstablished) {
-          recordExistingInboxAsBaseline();
+        if (!isBaselineReady) {
+          captureBaselineSnapshot();
         } else {
           scheduleDebouncedScan();
         }
@@ -787,7 +801,8 @@
       if (document.body) {
         observer.observe(document.body, {
           childList: true,
-          subtree: true
+          subtree: true,
+          characterData: true
         });
       }
 
@@ -806,12 +821,12 @@
 
       if (pollScanIntervalId) clearInterval(pollScanIntervalId);
       pollScanIntervalId = setInterval(() => {
-        if (isBaselineEstablished) {
+        if (isBaselineReady) {
           scanInboxBatched();
         } else {
-          recordExistingInboxAsBaseline();
+          captureBaselineSnapshot();
         }
-      }, 2000);
+      }, 1800);
 
       await sendHeartbeatPing();
     } catch (err) {
@@ -839,16 +854,16 @@
     }
 
     if (message.type === 'PING_VIBE_CONTENT') {
-      sendResponse({ ok: true });
+      sendResponse({ ok: true, inboxRowCount: lastCandidateCount, isBaselineReady });
       return false;
     }
 
     if (message.type === 'TRIGGER_SCAN') {
       (async () => {
-        if (isBaselineEstablished) {
+        if (isBaselineReady) {
           await scanInboxBatched();
         } else {
-          recordExistingInboxAsBaseline();
+          captureBaselineSnapshot();
         }
         sendResponse({ ok: true });
       })();
@@ -856,7 +871,7 @@
     }
 
     if (message.type === 'RESET_SEEN_SIGNATURES') {
-      recordExistingInboxAsBaseline();
+      captureBaselineSnapshot();
       sendResponse({ ok: true });
       return false;
     }
@@ -869,7 +884,7 @@
           return;
         }
         const provider = detectProvider();
-        const elements = collectInboxRowElements(provider);
+        const elements = collectCandidateElements(provider);
         for (const el of elements) {
           const emailData = provider === 'Gmail' ? extractGmailRowData(el) : extractOutlookRowData(el);
           const { matched } = evaluateEmailMatch(emailData, currentSettings);
