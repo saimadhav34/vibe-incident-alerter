@@ -335,6 +335,7 @@ async function check24x7ConnectionHealth(notifyOnDisconnect = true) {
       detectedAccountEmail: detectedAccountEmail || '',
       monitoredEmail: settings.monitoredEmail || '',
       online: isOnline,
+      inboxRowCount: connectionHealth.inboxRowCount || 0,
       errorReason,
       lastHeartbeatAt: isConnectedNow ? Date.now() : connectionHealth.lastHeartbeatAt,
       connectedSince: isConnectedNow ? (connectionHealth.connectedSince || Date.now()) : null
@@ -810,6 +811,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           connectionHealth: {
             ...connectionHealth,
             online: hb.online !== false,
+            inboxRowCount: hb.inboxRowCount ?? connectionHealth.inboxRowCount ?? 0,
             errorReason: hb.online === false ? (hb.errorReason || 'Network connection lost') : '',
             lastHeartbeatAt: Date.now(),
             connectedSince: connectionHealth.connectedSince || Date.now()
