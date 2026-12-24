@@ -105,13 +105,13 @@
 
     if (provider === 'Gmail') {
       // 1. Check Gmail tab title: "Inbox (12) - user@gmail.com - Gmail"
-      const titleMatch = title.match(/Inbox\s*\((\d[\d,]*)\)/i) || title.match(/\((\d[\d,]*)\)/);
+      const titleMatch = title.match(/Inbox\s*\((\d[\d,]*)\)/i);
       if (titleMatch) {
         const parsed = parseInt(titleMatch[1].replace(/,/g, ''), 10);
         if (!Number.isNaN(parsed)) return parsed;
       }
 
-      // 2. Check Gmail left sidebar Inbox badge (.bsU inside Inbox nav item)
+      // 2. Check Gmail left sidebar Inbox badge (.bsU strictly inside the Inbox nav item, never Drafts!)
       const inboxNav = document.querySelector('a[href*="#inbox"][aria-label], [data-tooltip*="Inbox" i]');
       if (inboxNav) {
         const aria = inboxNav.getAttribute('aria-label') || '';
@@ -120,11 +120,12 @@
           const parsed = parseInt(ariaMatch[1].replace(/,/g, ''), 10);
           if (!Number.isNaN(parsed)) return parsed;
         }
-        const badgeEl = inboxNav.closest('.aim')?.querySelector('.bsU') || document.querySelector('.aim .aio .bsU');
+        const badgeEl = inboxNav.closest('.aim')?.querySelector('.bsU');
         if (badgeEl && badgeEl.textContent) {
           const parsed = parseInt(badgeEl.textContent.replace(/,/g, '').trim(), 10);
           if (!Number.isNaN(parsed)) return parsed;
         }
+        return 0;
       }
     } else {
       // Outlook Web:
