@@ -196,7 +196,8 @@ function renderSettings(settings) {
   els.mailProviderSelect.value = currentSettings.mailProvider || 'auto';
   els.soundTypeSelect.value = currentSettings.soundType || 'pagerduty';
 
-  const mode = currentSettings.matchMode === 'all' ? 'all' : 'any';
+  const validModes = ['smart', 'any', 'all'];
+  const mode = validModes.includes(currentSettings.matchMode) ? currentSettings.matchMode : 'any';
   els.matchModeSelect.value = mode;
 
   const volPct = Math.round((Number(currentSettings.volume) || 0.9) * 100);
