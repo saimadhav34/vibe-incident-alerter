@@ -69,9 +69,15 @@ function evaluateKeywordsInText(subject, sender, snippet, settings) {
   if (activeKeywords.length === 0) return { matched: false, matchedKeywords: [] };
 
   const haystack = normalizeForMatch(`${subject} ${sender} ${snippet}`);
+  const compactHaystack = haystack.replace(/\s+/g, '');
   const matchedKeywords = [];
   for (let i = 0; i < activeKeywords.length; i++) {
-    if (haystack.includes(activeKeywords[i])) {
+    const normKw = activeKeywords[i];
+    const compactKw = normKw.replace(/\s+/g, '');
+    if (
+      haystack.includes(normKw) ||
+      (compactKw.length >= 4 && compactHaystack.includes(compactKw))
+    ) {
       matchedKeywords.push(rawKeywords[i] || activeKeywords[i]);
     }
   }
@@ -92,9 +98,14 @@ function decodeXmlEntities(str) {
 }
 
 // Checker Plus for Gmail style background Atom feed parser (https://mail.google.com/mail/feed/atom)
-async function pollGmailAtomFeed(settings) {
+async function pollGmailAtomFeed(settings, matchingTab = null) {
   try {
-    const res = await fetch('https://mail.google.com/mail/feed/atom', {
+    const uMatch = (matchingTab?.url || '').match(/\/mail\/u\/(\d+)\//);
+    const feedUrl = uMatch
+      ? `https://mail.google.com/mail/u/${uMatch[1]}/feed/atom`
+      : 'https://mail.google.com/mail/feed/atom';
+
+    const res = await fetch(feedUrl, {
       credentials: 'include',
       cache: 'no-store'
     });
@@ -113,45 +124,48 @@ async function pollGmailAtomFeed(settings) {
       const id = decodeXmlEntities((block.match(/<id>([\s\S]*?)<\/id>/i) || [])[1] || '');
       const title = decodeXmlEntities((block.match(/<title>([\s\S]*?)<\/title>/i) || [])[1] || '(No Subject)');
       const summary = decodeXmlEntities((block.match(/<summary>([\s\S]*?)<\/summary>/i) || [])[1] || '');
+      const issuedStr = decodeXmlEntities((block.match(/<modified>([\s\S]*?)<\/modified>/i) || block.match(/<issued>([\s\S]*?)<\/issued>/i) || [])[1] || '');
       const authorName = decodeXmlEntities((block.match(/<name>([\s\S]*?)<\/name>/i) || [])[1] || '');
       const authorEmail = decodeXmlEntities((block.match(/<email>([\s\S]*?)<\/email>/i) || [])[1] || '');
       const sender = authorEmail ? `${authorName} <${authorEmail}>`.trim() : (authorName || 'Gmail Sender');
       const { matched, matchedKeywords } = evaluateKeywordsInText(title, sender, summary, settings);
+      const issuedMs = issuedStr ? Date.parse(issuedStr) : 0;
 
       entries.push({
-        id: id || `${title}|${sender}`,
+        id: `${id}|${issuedStr}`,
         sender,
         subject: title,
         snippet: summary,
+        issuedMs: Number.isNaN(issuedMs) ? 0 : issuedMs,
         provider: 'Gmail',
         isVibeMatch: matched,
         matchedKeywords
       });
     }
 
-    if (!atomBaselineInitialized) {
+    const storedAtom = await chrome.storage.local.get(['seenAtomIds']);
+    const prevSeenSet = new Set(Array.isArray(storedAtom.seenAtomIds) ? storedAtom.seenAtomIds : []);
+
+    if (settings.enabled !== false) {
       for (const e of entries) {
-        seenAtomEntryIds.add(e.id);
-      }
-      atomBaselineInitialized = true;
-    } else if (settings.enabled !== false) {
-      for (const e of entries) {
-        if (!seenAtomEntryIds.has(e.id)) {
-          seenAtomEntryIds.add(e.id);
-          if (e.isVibeMatch) {
-            await triggerIncidentAlarm({
-              id: `atom-${Date.now()}`,
-              subject: e.subject,
-              sender: e.sender,
-              snippet: e.snippet,
-              provider: 'Gmail',
-              matchedKeywords: e.matchedKeywords
-            }, null);
-            break;
-          }
+        if (!prevSeenSet.has(e.id) && e.isVibeMatch) {
+          await triggerIncidentAlarm({
+            id: `atom-${Date.now()}`,
+            subject: e.subject,
+            sender: e.sender,
+            snippet: e.snippet,
+            provider: 'Gmail',
+            matchedKeywords: e.matchedKeywords
+          }, matchingTab);
+          break;
         }
       }
     }
+
+    // Persist current unread entry IDs so each unread email triggers once and any new email/reply triggers immediately
+    await chrome.storage.local.set({
+      seenAtomIds: entries.map(e => e.id)
+    });
 
     return {
       unreadCount: fullCount,
@@ -236,6 +250,7 @@ async function initializeDefaults() {
     }
 
     updates.alarmState = DEFAULT_ALARM_STATE;
+    updates.seenAtomIds = [];
 
     if (!Array.isArray(stored.incidentHistory)) {
       updates.incidentHistory = [];
@@ -468,8 +483,21 @@ async function check24x7ConnectionHealth(notifyOnDisconnect = true, ignoreTabId 
     const isOnline = connectionHealth.online !== false;
     const isConnectedNow = hasTabs && isOnline;
 
+    // Poll Gmail Atom feed when a Gmail tab is open so new unread emails trigger even in background tabs
+    let atomData = null;
+    const hasOpenGmailTab = tabs.some(t => (t.url || '').includes('mail.google.com'));
+    if (hasOpenGmailTab) {
+      atomData = await pollGmailAtomFeed(settings, matchingTab);
+    }
+
     let unreadCount = hasTabs ? Number(connectionHealth.unreadCount ?? 0) : 0;
-    if (hasTabs && matchingTab && matchingTab.title) {
+    let unreadEmails = hasTabs && Array.isArray(connectionHealth.unreadEmails) ? connectionHealth.unreadEmails : [];
+    if (atomData) {
+      unreadCount = atomData.unreadCount;
+      if (atomData.unreadEmails.length > 0) {
+        unreadEmails = atomData.unreadEmails;
+      }
+    } else if (hasTabs && matchingTab && matchingTab.title) {
       const fromTitle = extractUnreadCountFromTabTitle(matchingTab.title);
       if (fromTitle !== null) {
         unreadCount = fromTitle;
@@ -495,7 +523,7 @@ async function check24x7ConnectionHealth(notifyOnDisconnect = true, ignoreTabId 
       online: isOnline,
       inboxRowCount: hasTabs ? (connectionHealth.inboxRowCount || 0) : 0,
       unreadCount,
-      unreadEmails: hasTabs && Array.isArray(connectionHealth.unreadEmails) ? connectionHealth.unreadEmails : [],
+      unreadEmails,
       errorReason,
       lastHeartbeatAt: isConnectedNow ? Date.now() : connectionHealth.lastHeartbeatAt,
       connectedSince: isConnectedNow ? (connectionHealth.connectedSince || Date.now()) : null
@@ -555,11 +583,17 @@ async function triggerIncidentAlarm(payload, senderTab) {
   const {
     settings = DEFAULT_SETTINGS,
     incidentHistory = [],
-    connectionHealth = {}
-  } = await chrome.storage.local.get(['settings', 'incidentHistory', 'connectionHealth']);
+    connectionHealth = {},
+    lastGlobalTriggerMs = 0
+  } = await chrome.storage.local.get(['settings', 'incidentHistory', 'connectionHealth', 'lastGlobalTriggerMs']);
 
   if (!settings.enabled && !payload.isTest) {
     return { triggered: false, reason: 'disabled' };
+  }
+
+  // Prevent duplicate double-firing when both Atom feed and DOM scanner detect the same incoming email within 5 seconds
+  if (!payload.isTest && Date.now() - Number(lastGlobalTriggerMs || 0) < 5000) {
+    return { triggered: false, reason: 'deduped' };
   }
 
   const emailId = payload.id || `incident-${Date.now()}`;
@@ -589,7 +623,8 @@ async function triggerIncidentAlarm(payload, senderTab) {
 
   await chrome.storage.local.set({
     alarmState: newAlarmState,
-    incidentHistory: updatedHistory
+    incidentHistory: updatedHistory,
+    lastGlobalTriggerMs: Date.now()
   });
 
   await syncBadgeWithState(newAlarmState, settings, connectionHealth);
