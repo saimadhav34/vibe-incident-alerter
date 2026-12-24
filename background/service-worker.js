@@ -262,7 +262,7 @@ async function initializeDefaults() {
   }
 }
 
-// Toolbar Badge: shows PAGE, OFF, ERR, AWAY, or ON (no fluctuating unread count)
+// Checker Plus style Toolbar Badge: shows live unread count (e.g. "1", "5", "99+") or "PAGE" when alarm is ringing!
 async function syncBadgeWithState(alarmState, settings, connectionHealth) {
   try {
     if (alarmState && alarmState.active) {
@@ -280,14 +280,21 @@ async function syncBadgeWithState(alarmState, settings, connectionHealth) {
       await chrome.action.setBadgeBackgroundColor({ color: '#EF4444' });
       return;
     }
-    if (settings && settings.awayMode) {
-      await chrome.action.setBadgeText({ text: 'AWAY' });
-      await chrome.action.setBadgeBackgroundColor({ color: '#8B5CF6' });
+
+    const unread = Number(connectionHealth?.unreadCount ?? 0);
+    if (unread > 0) {
+      const badgeStr = unread > 99 ? '99+' : String(unread);
+      await chrome.action.setBadgeText({ text: badgeStr });
+      await chrome.action.setBadgeBackgroundColor({
+        color: settings?.awayMode ? '#8B5CF6' : '#0284C7'
+      });
       return;
     }
 
-    await chrome.action.setBadgeText({ text: 'ON' });
-    await chrome.action.setBadgeBackgroundColor({ color: '#10B981' });
+    await chrome.action.setBadgeText({ text: '0' });
+    await chrome.action.setBadgeBackgroundColor({
+      color: settings?.awayMode ? '#8B5CF6' : '#10B981'
+    });
   } catch (err) {
     console.error('Error updating badge:', err);
   }
@@ -461,6 +468,16 @@ async function check24x7ConnectionHealth(notifyOnDisconnect = true, ignoreTabId 
     const isOnline = connectionHealth.online !== false;
     const isConnectedNow = hasTabs && isOnline;
 
+    let unreadCount = hasTabs ? Number(connectionHealth.unreadCount ?? 0) : 0;
+    if (hasTabs && matchingTab && matchingTab.title) {
+      const fromTitle = extractUnreadCountFromTabTitle(matchingTab.title);
+      if (fromTitle !== null) {
+        unreadCount = fromTitle;
+      } else if (/Inbox\b/i.test(matchingTab.title) && !/Inbox\s*\(/i.test(matchingTab.title)) {
+        unreadCount = 0;
+      }
+    }
+
     let errorReason = '';
     if (!hasTabs) {
       errorReason = 'Mail tab was closed — 24/7 connection lost!';
@@ -477,6 +494,8 @@ async function check24x7ConnectionHealth(notifyOnDisconnect = true, ignoreTabId 
       monitoredEmail: settings.monitoredEmail || '',
       online: isOnline,
       inboxRowCount: hasTabs ? (connectionHealth.inboxRowCount || 0) : 0,
+      unreadCount,
+      unreadEmails: hasTabs && Array.isArray(connectionHealth.unreadEmails) ? connectionHealth.unreadEmails : [],
       errorReason,
       lastHeartbeatAt: isConnectedNow ? Date.now() : connectionHealth.lastHeartbeatAt,
       connectedSince: isConnectedNow ? (connectionHealth.connectedSince || Date.now()) : null
