@@ -224,9 +224,13 @@ async function initializeDefaults() {
       if (!stored.settings.soundType || stored.settings.soundType === 'siren') {
         merged.soundType = 'pagerduty';
       }
-      if (!stored.settings._v27AutoReopenMigrated) {
+      if (!stored.settings._v28Migrated) {
         merged.autoReconnectTab = true;
-        merged._v27AutoReopenMigrated = true;
+        merged.matchMode = 'any';
+        if (!Array.isArray(merged.keywords) || merged.keywords.length === 0) {
+          merged.keywords = [...DEFAULT_KEYWORDS];
+        }
+        merged._v28Migrated = true;
       }
       updates.settings = merged;
     }
@@ -258,7 +262,7 @@ async function initializeDefaults() {
   }
 }
 
-// Checker Plus style Toolbar Badge: shows live unread count (e.g. "5", "12", "99+") or "PAGE" when alarm is ringing!
+// Toolbar Badge: shows PAGE, OFF, ERR, AWAY, or ON (no fluctuating unread count)
 async function syncBadgeWithState(alarmState, settings, connectionHealth) {
   try {
     if (alarmState && alarmState.active) {
@@ -276,18 +280,13 @@ async function syncBadgeWithState(alarmState, settings, connectionHealth) {
       await chrome.action.setBadgeBackgroundColor({ color: '#EF4444' });
       return;
     }
-
-    const unread = Number(connectionHealth?.unreadCount ?? 0);
-    if (unread > 0) {
-      const badgeStr = unread > 99 ? '99+' : String(unread);
-      await chrome.action.setBadgeText({ text: badgeStr });
-      await chrome.action.setBadgeBackgroundColor({
-        color: settings?.awayMode ? '#8B5CF6' : '#0284C7'
-      });
+    if (settings && settings.awayMode) {
+      await chrome.action.setBadgeText({ text: 'AWAY' });
+      await chrome.action.setBadgeBackgroundColor({ color: '#8B5CF6' });
       return;
     }
 
-    await chrome.action.setBadgeText({ text: '0' });
+    await chrome.action.setBadgeText({ text: 'ON' });
     await chrome.action.setBadgeBackgroundColor({ color: '#10B981' });
   } catch (err) {
     console.error('Error updating badge:', err);
@@ -430,9 +429,13 @@ async function check24x7ConnectionHealth(notifyOnDisconnect = true, ignoreTabId 
     ]);
 
     const settings = { ...DEFAULT_SETTINGS, ...rawSettings };
-    if (!settings._v27AutoReopenMigrated) {
+    if (!settings._v28Migrated) {
       settings.autoReconnectTab = true;
-      settings._v27AutoReopenMigrated = true;
+      settings.matchMode = 'any';
+      if (!Array.isArray(settings.keywords) || settings.keywords.length === 0) {
+        settings.keywords = [...DEFAULT_KEYWORDS];
+      }
+      settings._v28Migrated = true;
       await chrome.storage.local.set({ settings });
     }
 
@@ -450,29 +453,6 @@ async function check24x7ConnectionHealth(notifyOnDisconnect = true, ignoreTabId 
     }
     if (!matchingTab && tabs.length > 0) {
       matchingTab = tabs[0];
-    }
-
-    // Only poll Gmail Atom Feed when a Gmail tab is actually open (so closing Gmail is always detected as Connection Lost!)
-    let atomData = null;
-    const hasOpenGmailTab = tabs.some(t => (t.url || '').includes('mail.google.com'));
-    if (hasOpenGmailTab) {
-      atomData = await pollGmailAtomFeed(settings);
-    }
-
-    // Extract unread count when connected; 0 when disconnected
-    let unreadCount = tabs.length > 0 ? (connectionHealth.unreadCount ?? 0) : 0;
-    let unreadEmails = tabs.length > 0 && Array.isArray(connectionHealth.unreadEmails) ? connectionHealth.unreadEmails : [];
-
-    if (atomData) {
-      unreadCount = atomData.unreadCount;
-      if (atomData.unreadEmails.length > 0) {
-        unreadEmails = atomData.unreadEmails;
-      }
-    } else if (matchingTab && matchingTab.title) {
-      const fromTitle = extractUnreadCountFromTabTitle(matchingTab.title);
-      if (fromTitle !== null) {
-        unreadCount = fromTitle;
-      }
     }
 
     const wasConnected = connectionHealth.connected !== false;
@@ -497,8 +477,6 @@ async function check24x7ConnectionHealth(notifyOnDisconnect = true, ignoreTabId 
       monitoredEmail: settings.monitoredEmail || '',
       online: isOnline,
       inboxRowCount: hasTabs ? (connectionHealth.inboxRowCount || 0) : 0,
-      unreadCount,
-      unreadEmails,
       errorReason,
       lastHeartbeatAt: isConnectedNow ? Date.now() : connectionHealth.lastHeartbeatAt,
       connectedSince: isConnectedNow ? (connectionHealth.connectedSince || Date.now()) : null
