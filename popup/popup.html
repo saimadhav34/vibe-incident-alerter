@@ -51,7 +51,11 @@
     <!-- Section 1: Mailbox & Essential Modes -->
     <section class="card">
       <div class="card-head">
-        <span class="card-label">Mailbox Connection</span>
+        <span class="card-label">Mailbox &amp; Unread Status</span>
+        <div class="unread-chip">
+          <span>Unread: <strong id="statUnreadCount">0</strong></span>
+          <button type="button" id="checkMailNowBtn" class="icon-btn" title="Refresh unread count">↻</button>
+        </div>
       </div>
 
       <div class="row">
