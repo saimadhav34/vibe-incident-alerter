@@ -21,7 +21,7 @@ const DEFAULT_SETTINGS = {
   volume: 0.9,
   escalateVolume: true,
   voiceReadout: false,
-  autoReconnectTab: false,
+  autoReconnectTab: true,
   screenStrobe: true,
   autoOpenEmail: true,
   autoPopWindow: true,
@@ -224,6 +224,10 @@ async function initializeDefaults() {
       if (!stored.settings.soundType || stored.settings.soundType === 'siren') {
         merged.soundType = 'pagerduty';
       }
+      if (!stored.settings._v27AutoReopenMigrated) {
+        merged.autoReconnectTab = true;
+        merged._v27AutoReopenMigrated = true;
+      }
       updates.settings = merged;
     }
 
@@ -409,12 +413,12 @@ async function stopOffscreenAlarm() {
   }
 }
 
-async function check24x7ConnectionHealth(notifyOnDisconnect = true) {
+async function check24x7ConnectionHealth(notifyOnDisconnect = true, ignoreTabId = null) {
   try {
     await ensureContentScriptsInOpenMailTabs();
 
     const {
-      settings = DEFAULT_SETTINGS,
+      settings: rawSettings = DEFAULT_SETTINGS,
       alarmState = DEFAULT_ALARM_STATE,
       connectionHealth = {},
       detectedAccountEmail = ''
@@ -425,7 +429,15 @@ async function check24x7ConnectionHealth(notifyOnDisconnect = true) {
       'detectedAccountEmail'
     ]);
 
-    const tabs = await chrome.tabs.query({ url: WEBMAIL_URL_PATTERNS });
+    const settings = { ...DEFAULT_SETTINGS, ...rawSettings };
+    if (!settings._v27AutoReopenMigrated) {
+      settings.autoReconnectTab = true;
+      settings._v27AutoReopenMigrated = true;
+      await chrome.storage.local.set({ settings });
+    }
+
+    const rawTabs = await chrome.tabs.query({ url: WEBMAIL_URL_PATTERNS });
+    const tabs = ignoreTabId ? rawTabs.filter(t => t.id !== ignoreTabId) : rawTabs;
     const cleanTarget = (settings.monitoredEmail || '').trim().toLowerCase();
 
     let matchingTab = null;
@@ -440,18 +452,16 @@ async function check24x7ConnectionHealth(notifyOnDisconnect = true) {
       matchingTab = tabs[0];
     }
 
-    // Also poll Gmail Atom Feed if Gmail is used or open
+    // Only poll Gmail Atom Feed when a Gmail tab is actually open (so closing Gmail is always detected as Connection Lost!)
     let atomData = null;
-    const isGmailActive =
-      settings.mailProvider === 'gmail' ||
-      tabs.some(t => (t.url || '').includes('mail.google.com'));
-    if (isGmailActive) {
+    const hasOpenGmailTab = tabs.some(t => (t.url || '').includes('mail.google.com'));
+    if (hasOpenGmailTab) {
       atomData = await pollGmailAtomFeed(settings);
     }
 
-    // Extract unread count from Atom feed, content script heartbeat, or tab title
-    let unreadCount = connectionHealth.unreadCount ?? 0;
-    let unreadEmails = Array.isArray(connectionHealth.unreadEmails) ? connectionHealth.unreadEmails : [];
+    // Extract unread count when connected; 0 when disconnected
+    let unreadCount = tabs.length > 0 ? (connectionHealth.unreadCount ?? 0) : 0;
+    let unreadEmails = tabs.length > 0 && Array.isArray(connectionHealth.unreadEmails) ? connectionHealth.unreadEmails : [];
 
     if (atomData) {
       unreadCount = atomData.unreadCount;
@@ -466,13 +476,14 @@ async function check24x7ConnectionHealth(notifyOnDisconnect = true) {
     }
 
     const wasConnected = connectionHealth.connected !== false;
-    const hasTabs = tabs.length > 0 || Boolean(atomData);
+    // Strictly require an open mail tab (tabs.length > 0) so closing Gmail/Outlook ALWAYS triggers Connection Lost!
+    const hasTabs = tabs.length > 0;
     const isOnline = connectionHealth.online !== false;
     const isConnectedNow = hasTabs && isOnline;
 
     let errorReason = '';
     if (!hasTabs) {
-      errorReason = 'No Outlook Web or Gmail tab is open — 24/7 monitoring is interrupted!';
+      errorReason = 'Mail tab was closed — 24/7 connection lost!';
     } else if (!isOnline) {
       errorReason = connectionHealth.errorReason || 'Network / Mailbox connection lost!';
     }
@@ -485,7 +496,7 @@ async function check24x7ConnectionHealth(notifyOnDisconnect = true) {
       detectedAccountEmail: detectedAccountEmail || '',
       monitoredEmail: settings.monitoredEmail || '',
       online: isOnline,
-      inboxRowCount: connectionHealth.inboxRowCount || 0,
+      inboxRowCount: hasTabs ? (connectionHealth.inboxRowCount || 0) : 0,
       unreadCount,
       unreadEmails,
       errorReason,
@@ -497,32 +508,37 @@ async function check24x7ConnectionHealth(notifyOnDisconnect = true) {
     await syncBadgeWithState(alarmState, settings, nextHealth);
 
     if (settings.enabled && !isConnectedNow && (wasConnected || notifyOnDisconnect)) {
-      if (!hasTabs && settings.autoReconnectTab) {
-        await connectOrOpenMailbox(settings.monitoredEmail, settings.mailProvider);
-        return nextHealth;
+      const lastAlerted = connectionHealth.lastDisconnectAlertAt || 0;
+      if (Date.now() - lastAlerted > 4000) {
+        await chrome.storage.local.set({
+          connectionHealth: { ...nextHealth, lastDisconnectAlertAt: Date.now() }
+        });
+        await playConnectionLostBeep();
+        try {
+          await chrome.notifications.create('vibe-connection-lost', {
+            type: 'basic',
+            iconUrl: chrome.runtime.getURL('icons/icon-128.png'),
+            title: '⚠️ 24/7 MAIL CONNECTION LOST!',
+            message: settings.autoReconnectTab !== false
+              ? `${errorReason}\nReopening your mailbox tab automatically...`
+              : `${errorReason}\nClick below to reconnect your mailbox immediately.`,
+            priority: 2,
+            requireInteraction: true,
+            buttons: [
+              { title: '🔄 Reconnect & Open Mail Now' },
+              { title: 'Dismiss' }
+            ]
+          });
+        } catch (_e) {}
       }
 
-      if (settings.connLostAlert !== false) {
-        const lastAlerted = connectionHealth.lastDisconnectAlertAt || 0;
-        if (Date.now() - lastAlerted > 25000) {
-          await chrome.storage.local.set({
-            connectionHealth: { ...nextHealth, lastDisconnectAlertAt: Date.now() }
-          });
-          await playConnectionLostBeep();
-          try {
-            await chrome.notifications.create('vibe-connection-lost', {
-              type: 'basic',
-              iconUrl: chrome.runtime.getURL('icons/icon-128.png'),
-              title: '⚠️ 24/7 MAIL CONNECTION LOST!',
-              message: `${errorReason}\nClick below to reconnect your mailbox immediately.`,
-              priority: 2,
-              requireInteraction: true,
-              buttons: [
-                { title: '🔄 Reconnect & Open Mail Now' },
-                { title: 'Dismiss' }
-              ]
-            });
-          } catch (_e) {}
+      // If Auto-Reopen is enabled, reopen the closed mail tab after 1.5 seconds so the user sees the Connection Lost alert AND gets reconnected!
+      if (!hasTabs && settings.autoReconnectTab !== false) {
+        await sleep(1500);
+        const currentTabs = await chrome.tabs.query({ url: WEBMAIL_URL_PATTERNS });
+        const activeTabs = ignoreTabId ? currentTabs.filter(t => t.id !== ignoreTabId) : currentTabs;
+        if (activeTabs.length === 0) {
+          await connectOrOpenMailbox(settings.monitoredEmail, settings.mailProvider);
         }
       }
     } else if (isConnectedNow) {
@@ -837,8 +853,8 @@ chrome.runtime.onStartup.addListener(() => {
   initializeDefaults();
 });
 
-chrome.tabs.onRemoved.addListener(async () => {
-  await check24x7ConnectionHealth(true);
+chrome.tabs.onRemoved.addListener(async (tabId) => {
+  await check24x7ConnectionHealth(true, tabId);
 });
 
 chrome.tabs.onUpdated.addListener(async (_tabId, changeInfo, tab) => {
@@ -860,6 +876,8 @@ chrome.tabs.onUpdated.addListener(async (_tabId, changeInfo, tab) => {
         } catch (_e) {}
       }
       await check24x7ConnectionHealth(false);
+    } else if (changeInfo.status === 'complete') {
+      await check24x7ConnectionHealth(true);
     }
   }
 });
