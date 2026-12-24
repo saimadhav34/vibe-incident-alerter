@@ -1,6 +1,6 @@
-// Popup Controller for Vibe On-Call Email Alerter (Clean & Minimal UI)
+// Popup Controller for Vibe On-Call Email Alerter (Clean UI + Keyword Checkboxes & Match Mode)
 
-const DEFAULT_KEYWORDS = [
+const PRESET_KEYWORDS = [
   'vibe on call',
   'you are being paged',
   'cibranium labs'
@@ -11,12 +11,12 @@ const DEFAULT_SETTINGS = {
   awayMode: false,
   monitoredEmail: '',
   mailProvider: 'auto',
-  keywords: DEFAULT_KEYWORDS,
-  matchMode: 'smart',
+  keywords: [...PRESET_KEYWORDS],
+  matchMode: 'any',
   senderFilter: '',
   unreadOnly: false,
   alertOnExistingUnread: false,
-  loopSound: true,
+  loopSound: false,
   soundType: 'pagerduty',
   volume: 0.9,
   escalateVolume: true,
@@ -47,8 +47,6 @@ const els = {
   ackAlarmBtn: document.getElementById('ackAlarmBtn'),
   openMailTabBtn: document.getElementById('openMailTabBtn'),
 
-  statUnreadCount: document.getElementById('statUnreadCount'),
-  checkMailNowBtn: document.getElementById('checkMailNowBtn'),
   monitoredEmailInput: document.getElementById('monitoredEmailInput'),
   mailProviderSelect: document.getElementById('mailProviderSelect'),
   connectMailboxBtn: document.getElementById('connectMailboxBtn'),
@@ -71,6 +69,8 @@ const els = {
   removeCustomAudioBtn: document.getElementById('removeCustomAudioBtn'),
 
   resetKeywordsBtn: document.getElementById('resetKeywordsBtn'),
+  matchModeSelect: document.getElementById('matchModeSelect'),
+  presetCheckboxes: Array.from(document.querySelectorAll('.preset-kw-checkbox')),
   keywordInput: document.getElementById('keywordInput'),
   addKeywordBtn: document.getElementById('addKeywordBtn'),
   keywordsList: document.getElementById('keywordsList'),
@@ -79,12 +79,10 @@ const els = {
 
 let currentSettings = { ...DEFAULT_SETTINGS };
 let currentAlarmState = { active: false, incident: null };
-let currentConnection = { connected: false, openTabCount: 0, unreadCount: 0 };
+let currentConnection = { connected: false, openTabCount: 0 };
 
 function renderConnectionStatus(conn, settings) {
-  currentConnection = conn || { connected: false, openTabCount: 0, unreadCount: 0 };
-  const unread = Number(currentConnection.unreadCount || 0);
-  els.statUnreadCount.textContent = String(unread);
+  currentConnection = conn || { connected: false, openTabCount: 0 };
 
   if (!settings.enabled) {
     els.connectionBadge.textContent = 'Paused';
@@ -95,14 +93,13 @@ function renderConnectionStatus(conn, settings) {
   }
 
   if (currentConnection.connected && currentConnection.openTabCount > 0) {
-    els.connectionBadge.textContent = 'Connected';
+    els.connectionBadge.textContent = settings.awayMode ? 'Away Mode' : 'Connected';
     els.connectionBadge.className = 'status-pill status-ok';
     const acct =
       currentConnection.detectedAccountEmail ||
       settings.monitoredEmail ||
-      currentConnection.activeTabTitle ||
-      'Mail tab active';
-    els.connectionSubtext.textContent = `${acct} • ${unread} unread`;
+      '24/7 Mail Tab Active';
+    els.connectionSubtext.textContent = acct;
     els.connectionLostPanel.classList.add('hidden');
   } else {
     els.connectionBadge.textContent = 'Disconnected';
@@ -134,10 +131,21 @@ function renderAlarmBanner(alarmState, settings) {
 }
 
 function renderKeywords(keywords) {
-  els.keywordsList.innerHTML = '';
-  const list = Array.isArray(keywords) && keywords.length > 0 ? keywords : DEFAULT_KEYWORDS;
+  const activeList = Array.isArray(keywords) ? keywords : [...PRESET_KEYWORDS];
+  const lowerSet = new Set(activeList.map((k) => k.toLowerCase().trim()));
 
-  list.forEach((kw, idx) => {
+  // Sync the 3 preset checkboxes
+  for (const cb of els.presetCheckboxes) {
+    cb.checked = lowerSet.has(cb.value.toLowerCase());
+  }
+
+  // Render any extra custom keywords as removable chips
+  els.keywordsList.innerHTML = '';
+  const customKeywords = activeList.filter(
+    (k) => !PRESET_KEYWORDS.includes(k.toLowerCase().trim())
+  );
+
+  customKeywords.forEach((kw) => {
     const chip = document.createElement('span');
     chip.className = 'chip';
 
@@ -149,9 +157,11 @@ function renderKeywords(keywords) {
     removeBtn.textContent = '×';
     removeBtn.title = `Remove "${kw}"`;
     removeBtn.addEventListener('click', async () => {
-      const updated = list.filter((_, i) => i !== idx);
+      const updated = activeList.filter(
+        (item) => item.toLowerCase().trim() !== kw.toLowerCase().trim()
+      );
       await saveSettings({
-        keywords: updated.length > 0 ? updated : DEFAULT_KEYWORDS
+        keywords: updated.length > 0 ? updated : [...PRESET_KEYWORDS]
       });
     });
 
@@ -185,6 +195,9 @@ function renderSettings(settings) {
   }
   els.mailProviderSelect.value = currentSettings.mailProvider || 'auto';
   els.soundTypeSelect.value = currentSettings.soundType || 'pagerduty';
+
+  const mode = currentSettings.matchMode === 'all' ? 'all' : 'any';
+  els.matchModeSelect.value = mode;
 
   const volPct = Math.round((Number(currentSettings.volume) || 0.9) * 100);
   els.volumeSlider.value = String(volPct);
@@ -222,9 +235,13 @@ async function loadState() {
   ]);
 
   const mergedSettings = { ...DEFAULT_SETTINGS, ...(data.settings || {}) };
-  if (!mergedSettings._v27AutoReopenMigrated) {
+  if (!mergedSettings._v28Migrated) {
     mergedSettings.autoReconnectTab = true;
-    mergedSettings._v27AutoReopenMigrated = true;
+    mergedSettings.matchMode = 'any';
+    if (!Array.isArray(mergedSettings.keywords) || mergedSettings.keywords.length === 0) {
+      mergedSettings.keywords = [...PRESET_KEYWORDS];
+    }
+    mergedSettings._v28Migrated = true;
     await chrome.storage.local.set({ settings: mergedSettings });
   }
   renderSettings(mergedSettings);
@@ -268,8 +285,9 @@ function bindEvents() {
     await refreshConnectionStatus();
   });
 
-  els.awayModeToggle.addEventListener('change', () => {
-    saveSettings({ awayMode: els.awayModeToggle.checked });
+  els.awayModeToggle.addEventListener('change', async () => {
+    await saveSettings({ awayMode: els.awayModeToggle.checked });
+    await refreshConnectionStatus();
   });
 
   els.autoReconnectCheckbox.addEventListener('change', () => {
@@ -302,13 +320,6 @@ function bindEvents() {
 
   els.connectMailboxBtn.addEventListener('click', handleConnect);
   els.reconnectNowBtn.addEventListener('click', handleConnect);
-
-  els.checkMailNowBtn.addEventListener('click', async () => {
-    const status = await chrome.runtime.sendMessage({ type: 'CHECK_MAIL_NOW' });
-    if (status) {
-      renderConnectionStatus(status, currentSettings);
-    }
-  });
 
   els.ackAlarmBtn.addEventListener('click', async () => {
     await chrome.runtime.sendMessage({ type: 'ACKNOWLEDGE_ALARM' });
@@ -400,13 +411,37 @@ function bindEvents() {
     }
   });
 
+  // Match Mode selector
+  els.matchModeSelect.addEventListener('change', () => {
+    saveSettings({ matchMode: els.matchModeSelect.value });
+  });
+
+  // Preset keyword checkboxes
+  for (const cb of els.presetCheckboxes) {
+    cb.addEventListener('change', async () => {
+      const checkedPresets = els.presetCheckboxes
+        .filter((box) => box.checked)
+        .map((box) => box.value.toLowerCase());
+      const customKeywords = (currentSettings.keywords || []).filter(
+        (k) => !PRESET_KEYWORDS.includes(k.toLowerCase().trim())
+      );
+      const combined = [...checkedPresets, ...customKeywords];
+      if (combined.length === 0) {
+        // Keep at least one keyword active
+        cb.checked = true;
+        return;
+      }
+      await saveSettings({ keywords: combined });
+    });
+  }
+
   const handleAddKeyword = async () => {
     const val = els.keywordInput.value.trim().toLowerCase();
     if (!val) return;
     const list = Array.isArray(currentSettings.keywords)
       ? [...currentSettings.keywords]
-      : [...DEFAULT_KEYWORDS];
-    if (!list.some((k) => k.toLowerCase() === val)) {
+      : [...PRESET_KEYWORDS];
+    if (!list.some((k) => k.toLowerCase().trim() === val)) {
       list.push(val);
       await saveSettings({ keywords: list });
     }
@@ -422,7 +457,10 @@ function bindEvents() {
   });
 
   els.resetKeywordsBtn.addEventListener('click', () => {
-    saveSettings({ keywords: [...DEFAULT_KEYWORDS] });
+    saveSettings({
+      keywords: [...PRESET_KEYWORDS],
+      matchMode: 'any'
+    });
   });
 
   els.simulateIncidentBtn.addEventListener('click', async () => {
@@ -435,7 +473,7 @@ function bindEvents() {
         sender: 'Vibe On Call <alerts@cibraniumlabs.com>',
         snippet: 'vibe on call you are being paged — cibranium labs production alert',
         provider: 'Test',
-        matchedKeywords: DEFAULT_KEYWORDS
+        matchedKeywords: currentSettings.keywords || PRESET_KEYWORDS
       }
     });
   });
