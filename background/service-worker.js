@@ -1,5 +1,4 @@
-// Background Service Worker for Vibe Incident Email Alerter v2.2 (Manifest V3 - Chrome & Edge)
-// Auto-injects into open mail tabs, guarantees offscreen audio handshake, and triggers on every new matching email.
+// Background Service Worker for Vibe Incident Email Alerter v2.6 (Checker Plus Unread Monitor + 24/7 Watchdog)
 
 const DEFAULT_KEYWORDS = [
   'vibe on call',
@@ -16,7 +15,7 @@ const DEFAULT_SETTINGS = {
   matchMode: 'smart',
   senderFilter: '',
   unreadOnly: false,
-  alertOnExistingUnread: true,
+  alertOnExistingUnread: false,
   loopSound: true,
   soundType: 'pagerduty',
   volume: 0.9,
@@ -46,11 +45,136 @@ const WEBMAIL_URL_PATTERNS = [
   'https://outlook.cloud.microsoft/*'
 ];
 
+let atomBaselineInitialized = false;
+const seenAtomEntryIds = new Set();
+
 function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-// Automatically inject content.css & content.js into any already-open Outlook/Gmail tabs!
+function normalizeForMatch(text) {
+  return String(text || '')
+    .toLowerCase()
+    .replace(/[-_:/\\|•·,.;!?()"'[\]{}]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function evaluateKeywordsInText(subject, sender, snippet, settings) {
+  const rawKeywords =
+    Array.isArray(settings.keywords) && settings.keywords.length > 0
+      ? settings.keywords
+      : DEFAULT_KEYWORDS;
+  const activeKeywords = rawKeywords.map(k => normalizeForMatch(k)).filter(Boolean);
+  if (activeKeywords.length === 0) return { matched: false, matchedKeywords: [] };
+
+  const haystack = normalizeForMatch(`${subject} ${sender} ${snippet}`);
+  const matchedKeywords = [];
+  for (let i = 0; i < activeKeywords.length; i++) {
+    if (haystack.includes(activeKeywords[i])) {
+      matchedKeywords.push(rawKeywords[i] || activeKeywords[i]);
+    }
+  }
+
+  if (settings.matchMode === 'all') {
+    return { matched: matchedKeywords.length === activeKeywords.length, matchedKeywords };
+  }
+  return { matched: matchedKeywords.length > 0, matchedKeywords };
+}
+
+function decodeXmlEntities(str) {
+  return String(str || '')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'");
+}
+
+// Checker Plus for Gmail style background Atom feed parser (https://mail.google.com/mail/feed/atom)
+async function pollGmailAtomFeed(settings) {
+  try {
+    const res = await fetch('https://mail.google.com/mail/feed/atom', {
+      credentials: 'include',
+      cache: 'no-store'
+    });
+    if (!res.ok) return null;
+    const xml = await res.text();
+    if (!xml || !xml.includes('<feed')) return null;
+
+    const fullCountMatch = xml.match(/<fullcount>(\d+)<\/fullcount>/i);
+    const fullCount = fullCountMatch ? parseInt(fullCountMatch[1], 10) : 0;
+
+    const entryRegex = /<entry>([\s\S]*?)<\/entry>/gi;
+    const entries = [];
+    let match;
+    while ((match = entryRegex.exec(xml)) !== null) {
+      const block = match[1];
+      const id = decodeXmlEntities((block.match(/<id>([\s\S]*?)<\/id>/i) || [])[1] || '');
+      const title = decodeXmlEntities((block.match(/<title>([\s\S]*?)<\/title>/i) || [])[1] || '(No Subject)');
+      const summary = decodeXmlEntities((block.match(/<summary>([\s\S]*?)<\/summary>/i) || [])[1] || '');
+      const authorName = decodeXmlEntities((block.match(/<name>([\s\S]*?)<\/name>/i) || [])[1] || '');
+      const authorEmail = decodeXmlEntities((block.match(/<email>([\s\S]*?)<\/email>/i) || [])[1] || '');
+      const sender = authorEmail ? `${authorName} <${authorEmail}>`.trim() : (authorName || 'Gmail Sender');
+      const { matched, matchedKeywords } = evaluateKeywordsInText(title, sender, summary, settings);
+
+      entries.push({
+        id: id || `${title}|${sender}`,
+        sender,
+        subject: title,
+        snippet: summary,
+        provider: 'Gmail',
+        isVibeMatch: matched,
+        matchedKeywords
+      });
+    }
+
+    if (!atomBaselineInitialized) {
+      for (const e of entries) {
+        seenAtomEntryIds.add(e.id);
+      }
+      atomBaselineInitialized = true;
+    } else if (settings.enabled !== false) {
+      for (const e of entries) {
+        if (!seenAtomEntryIds.has(e.id)) {
+          seenAtomEntryIds.add(e.id);
+          if (e.isVibeMatch) {
+            await triggerIncidentAlarm({
+              id: `atom-${Date.now()}`,
+              subject: e.subject,
+              sender: e.sender,
+              snippet: e.snippet,
+              provider: 'Gmail',
+              matchedKeywords: e.matchedKeywords
+            }, null);
+            break;
+          }
+        }
+      }
+    }
+
+    return {
+      unreadCount: fullCount,
+      unreadEmails: entries.slice(0, 6)
+    };
+  } catch (_e) {
+    return null;
+  }
+}
+
+function extractUnreadCountFromTabTitle(title) {
+  if (!title) return null;
+  const m =
+    title.match(/Inbox\s*\((\d[\d,]*)\)/i) ||
+    title.match(/^\((\d[\d,]*)\)/) ||
+    title.match(/\((\d[\d,]*)\)\s*Mail/i);
+  if (m) {
+    const n = parseInt(m[1].replace(/,/g, ''), 10);
+    if (!Number.isNaN(n)) return n;
+  }
+  return null;
+}
+
 async function ensureContentScriptsInOpenMailTabs() {
   try {
     const tabs = await chrome.tabs.query({ url: WEBMAIL_URL_PATTERNS });
@@ -88,9 +212,7 @@ async function initializeDefaults() {
   try {
     const stored = await chrome.storage.local.get([
       'settings',
-      'alarmState',
       'incidentHistory',
-      'seenEmailIds',
       'connectionHealth'
     ]);
 
@@ -105,21 +227,18 @@ async function initializeDefaults() {
       updates.settings = merged;
     }
 
-    // Always start with alarmState inactive on startup/reload so opening mail never triggers a stale alarm
     updates.alarmState = DEFAULT_ALARM_STATE;
 
     if (!Array.isArray(stored.incidentHistory)) {
       updates.incidentHistory = [];
     }
 
-    if (!Array.isArray(stored.seenEmailIds)) {
-      updates.seenEmailIds = [];
-    }
-
     if (!stored.connectionHealth) {
       updates.connectionHealth = {
         connected: false,
         online: true,
+        unreadCount: 0,
+        unreadEmails: [],
         errorReason: '',
         lastHeartbeatAt: null,
         connectedSince: Date.now()
@@ -127,7 +246,7 @@ async function initializeDefaults() {
     }
 
     await chrome.storage.local.set(updates);
-    await chrome.alarms.create('vibe-heartbeat-scan', { periodInMinutes: 0.4 });
+    await chrome.alarms.create('vibe-heartbeat-scan', { periodInMinutes: 0.25 });
     await ensureContentScriptsInOpenMailTabs();
     await check24x7ConnectionHealth(false);
   } catch (err) {
@@ -135,6 +254,7 @@ async function initializeDefaults() {
   }
 }
 
+// Checker Plus style Toolbar Badge: shows live unread count (e.g. "5", "12", "99+") or "PAGE" when alarm is ringing!
 async function syncBadgeWithState(alarmState, settings, connectionHealth) {
   try {
     if (alarmState && alarmState.active) {
@@ -152,12 +272,18 @@ async function syncBadgeWithState(alarmState, settings, connectionHealth) {
       await chrome.action.setBadgeBackgroundColor({ color: '#EF4444' });
       return;
     }
-    if (settings && settings.awayMode) {
-      await chrome.action.setBadgeText({ text: 'AWAY' });
-      await chrome.action.setBadgeBackgroundColor({ color: '#8B5CF6' });
+
+    const unread = Number(connectionHealth?.unreadCount ?? 0);
+    if (unread > 0) {
+      const badgeStr = unread > 99 ? '99+' : String(unread);
+      await chrome.action.setBadgeText({ text: badgeStr });
+      await chrome.action.setBadgeBackgroundColor({
+        color: settings?.awayMode ? '#8B5CF6' : '#0284C7'
+      });
       return;
     }
-    await chrome.action.setBadgeText({ text: '24/7' });
+
+    await chrome.action.setBadgeText({ text: '0' });
     await chrome.action.setBadgeBackgroundColor({ color: '#10B981' });
   } catch (err) {
     console.error('Error updating badge:', err);
@@ -228,7 +354,6 @@ async function startOffscreenAlarm({
     }
     const { customAudioDataUrl = '' } = await chrome.storage.local.get('customAudioDataUrl');
 
-    // Retry up to 4 times in case offscreen.js is still finishing script load
     for (let attempt = 0; attempt < 4; attempt++) {
       try {
         const res = await chrome.runtime.sendMessage({
@@ -315,8 +440,33 @@ async function check24x7ConnectionHealth(notifyOnDisconnect = true) {
       matchingTab = tabs[0];
     }
 
+    // Also poll Gmail Atom Feed if Gmail is used or open
+    let atomData = null;
+    const isGmailActive =
+      settings.mailProvider === 'gmail' ||
+      tabs.some(t => (t.url || '').includes('mail.google.com'));
+    if (isGmailActive) {
+      atomData = await pollGmailAtomFeed(settings);
+    }
+
+    // Extract unread count from Atom feed, content script heartbeat, or tab title
+    let unreadCount = connectionHealth.unreadCount ?? 0;
+    let unreadEmails = Array.isArray(connectionHealth.unreadEmails) ? connectionHealth.unreadEmails : [];
+
+    if (atomData) {
+      unreadCount = atomData.unreadCount;
+      if (atomData.unreadEmails.length > 0) {
+        unreadEmails = atomData.unreadEmails;
+      }
+    } else if (matchingTab && matchingTab.title) {
+      const fromTitle = extractUnreadCountFromTabTitle(matchingTab.title);
+      if (fromTitle !== null) {
+        unreadCount = fromTitle;
+      }
+    }
+
     const wasConnected = connectionHealth.connected !== false;
-    const hasTabs = tabs.length > 0;
+    const hasTabs = tabs.length > 0 || Boolean(atomData);
     const isOnline = connectionHealth.online !== false;
     const isConnectedNow = hasTabs && isOnline;
 
@@ -336,6 +486,8 @@ async function check24x7ConnectionHealth(notifyOnDisconnect = true) {
       monitoredEmail: settings.monitoredEmail || '',
       online: isOnline,
       inboxRowCount: connectionHealth.inboxRowCount || 0,
+      unreadCount,
+      unreadEmails,
       errorReason,
       lastHeartbeatAt: isConnectedNow ? Date.now() : connectionHealth.lastHeartbeatAt,
       connectedSince: isConnectedNow ? (connectionHealth.connectedSince || Date.now()) : null
@@ -382,7 +534,7 @@ async function check24x7ConnectionHealth(notifyOnDisconnect = true) {
     return nextHealth;
   } catch (err) {
     console.warn('Error checking 24/7 connection health:', err);
-    return { connected: false, openTabCount: 0, errorReason: err.message };
+    return { connected: false, openTabCount: 0, unreadCount: 0, unreadEmails: [], errorReason: err.message };
   }
 }
 
@@ -429,8 +581,6 @@ async function triggerIncidentAlarm(payload, senderTab) {
 
   await syncBadgeWithState(newAlarmState, settings, connectionHealth);
 
-  // Away Mode ON -> loop continuously until acknowledged.
-  // Normal Mode (Away Mode OFF) -> trigger sound ONLY 3 times then stop!
   const isAwayMode = Boolean(settings.awayMode);
   const voiceText = `Urgent Vibe On Call Page from Cibranium Labs. ${incident.subject}`;
 
@@ -444,8 +594,6 @@ async function triggerIncidentAlarm(payload, senderTab) {
     voiceText
   });
 
-  // In Normal Mode (Away Mode OFF), automatically clear active alarm state after the 3 rings finish (~6s)
-  // so reopening/refreshing the mail tab later never re-triggers the old alarm!
   if (!isAwayMode) {
     setTimeout(() => {
       chrome.storage.local.set({
@@ -694,7 +842,7 @@ chrome.tabs.onRemoved.addListener(async () => {
 });
 
 chrome.tabs.onUpdated.addListener(async (_tabId, changeInfo, tab) => {
-  if (changeInfo.status === 'complete' && tab.url) {
+  if ((changeInfo.status === 'complete' || changeInfo.title) && tab.url) {
     const isMail =
       tab.url.includes('mail.google.com') ||
       tab.url.includes('outlook.office') ||
@@ -705,6 +853,12 @@ chrome.tabs.onUpdated.addListener(async (_tabId, changeInfo, tab) => {
         await chrome.tabs.update(tab.id, { autoDiscardable: false });
       } catch (_e) {}
       await ensureContentScriptsInOpenMailTabs();
+      if (changeInfo.title) {
+        // When tab title changes (e.g. Gmail "Inbox (5)" -> "Inbox (6)"), immediately trigger a scan!
+        try {
+          await chrome.tabs.sendMessage(tab.id, { type: 'TRIGGER_SCAN' });
+        } catch (_e) {}
+      }
       await check24x7ConnectionHealth(false);
     }
   }
@@ -806,23 +960,44 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     (async () => {
       try {
         const hb = message.payload || {};
-        const { connectionHealth = {} } = await chrome.storage.local.get('connectionHealth');
-        const updates = {
-          connectionHealth: {
-            ...connectionHealth,
-            online: hb.online !== false,
-            inboxRowCount: hb.inboxRowCount ?? connectionHealth.inboxRowCount ?? 0,
-            errorReason: hb.online === false ? (hb.errorReason || 'Network connection lost') : '',
-            lastHeartbeatAt: Date.now(),
-            connectedSince: connectionHealth.connectedSince || Date.now()
-          }
+        const { connectionHealth = {}, alarmState = DEFAULT_ALARM_STATE, settings = DEFAULT_SETTINGS } =
+          await chrome.storage.local.get(['connectionHealth', 'alarmState', 'settings']);
+        const nextHealth = {
+          ...connectionHealth,
+          connected: true,
+          online: hb.online !== false,
+          inboxRowCount: hb.inboxRowCount ?? connectionHealth.inboxRowCount ?? 0,
+          unreadCount: typeof hb.unreadCount === 'number' ? hb.unreadCount : (connectionHealth.unreadCount ?? 0),
+          unreadEmails: Array.isArray(hb.unreadEmails) ? hb.unreadEmails : (connectionHealth.unreadEmails || []),
+          errorReason: hb.online === false ? (hb.errorReason || 'Network connection lost') : '',
+          lastHeartbeatAt: Date.now(),
+          connectedSince: connectionHealth.connectedSince || Date.now()
         };
+        const updates = { connectionHealth: nextHealth };
         if (hb.detectedEmail) {
           updates.detectedAccountEmail = hb.detectedEmail;
         }
         await chrome.storage.local.set(updates);
-        await check24x7ConnectionHealth(hb.online === false);
+        await syncBadgeWithState(alarmState, settings, nextHealth);
         sendResponse({ ok: true });
+      } catch (err) {
+        sendResponse({ ok: false, error: err.message });
+      }
+    })();
+    return true;
+  }
+
+  if (message.type === 'CHECK_MAIL_NOW') {
+    (async () => {
+      try {
+        const tabs = await chrome.tabs.query({ url: WEBMAIL_URL_PATTERNS });
+        for (const t of tabs) {
+          if (t.id) {
+            await chrome.tabs.sendMessage(t.id, { type: 'TRIGGER_SCAN' }).catch(() => {});
+          }
+        }
+        const status = await check24x7ConnectionHealth(false);
+        sendResponse(status);
       } catch (err) {
         sendResponse({ ok: false, error: err.message });
       }
