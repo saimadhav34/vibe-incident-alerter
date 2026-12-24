@@ -188,9 +188,10 @@ async function refreshConnectionStatus() {
       elements.connectionBadge.className = 'conn-badge conn-badge-ok';
       elements.connectionBadge.textContent = `🟢 Connected (${status.openTabCount} tab${status.openTabCount > 1 ? 's' : ''})`;
       const acct = status.detectedAccountEmail || status.monitoredEmail;
+      const rowInfo = status.inboxRowCount ? ` • ${status.inboxRowCount} rows armed` : '';
       elements.connectionSubtext.textContent = acct
-        ? `24/7 watching inbox for ${acct}`
-        : `24/7 watching: "${(status.activeTabTitle || 'Webmail').slice(0, 36)}"`;
+        ? `24/7 watching ${acct}${rowInfo}`
+        : `24/7 watching "${(status.activeTabTitle || 'Webmail').slice(0, 30)}"${rowInfo}`;
     } else {
       elements.connectionLostPanel.classList.remove('hidden');
       elements.connectionLostReason.textContent =
