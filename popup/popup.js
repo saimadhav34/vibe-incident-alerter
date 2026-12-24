@@ -1,4 +1,4 @@
-// Popup UI Controller for Vibe On-Call Email Alerter v2.1 (Chrome & Edge)
+// Popup Controller for Vibe On-Call Email Alerter (Clean & Minimal UI)
 
 const DEFAULT_KEYWORDS = [
   'vibe on call',
@@ -15,13 +15,13 @@ const DEFAULT_SETTINGS = {
   matchMode: 'smart',
   senderFilter: '',
   unreadOnly: false,
-  alertOnExistingUnread: true,
+  alertOnExistingUnread: false,
   loopSound: true,
   soundType: 'pagerduty',
   volume: 0.9,
   escalateVolume: true,
   voiceReadout: false,
-  autoReconnectTab: false,
+  autoReconnectTab: true,
   screenStrobe: true,
   autoOpenEmail: true,
   autoPopWindow: true,
@@ -31,769 +31,433 @@ const DEFAULT_SETTINGS = {
   inPageBanner: true
 };
 
-let settingsState = { ...DEFAULT_SETTINGS };
-
-const elements = {
+const els = {
   enabledToggle: document.getElementById('enabledToggle'),
-  quickBreakBtn: document.getElementById('quickBreakBtn'),
-  livePulsePill: document.getElementById('livePulsePill'),
-  statUnreadCount: document.getElementById('statUnreadCount'),
-  statTotalPages: document.getElementById('statTotalPages'),
-  statAvgAck: document.getElementById('statAvgAck'),
-  statHeartbeat: document.getElementById('statHeartbeat'),
-  unreadPreviewCount: document.getElementById('unreadPreviewCount'),
-  unreadEmailsList: document.getElementById('unreadEmailsList'),
-  checkMailNowBtn: document.getElementById('checkMailNowBtn'),
+  connectionBadge: document.getElementById('connectionBadge'),
+  connectionSubtext: document.getElementById('connectionSubtext'),
+
   connectionLostPanel: document.getElementById('connectionLostPanel'),
   connectionLostReason: document.getElementById('connectionLostReason'),
   reconnectNowBtn: document.getElementById('reconnectNowBtn'),
+
   activeAlarmPanel: document.getElementById('activeAlarmPanel'),
   activeAlarmModeTitle: document.getElementById('activeAlarmModeTitle'),
   activeAlarmSubject: document.getElementById('activeAlarmSubject'),
   activeAlarmSender: document.getElementById('activeAlarmSender'),
   ackAlarmBtn: document.getElementById('ackAlarmBtn'),
-  snoozeAlarmBtn: document.getElementById('snoozeAlarmBtn'),
   openMailTabBtn: document.getElementById('openMailTabBtn'),
-  awayModeCard: document.getElementById('awayModeCard'),
-  awayModeIcon: document.getElementById('awayModeIcon'),
-  awayStatusBadge: document.getElementById('awayStatusBadge'),
+
+  statUnreadCount: document.getElementById('statUnreadCount'),
+  checkMailNowBtn: document.getElementById('checkMailNowBtn'),
+  monitoredEmailInput: document.getElementById('monitoredEmailInput'),
+  mailProviderSelect: document.getElementById('mailProviderSelect'),
+  connectMailboxBtn: document.getElementById('connectMailboxBtn'),
+
   awayModeToggle: document.getElementById('awayModeToggle'),
-  activeFeaturesCountBadge: document.getElementById('activeFeaturesCountBadge'),
-  screenStrobeToggle: document.getElementById('screenStrobeToggle'),
-  escalateVolumeCheckbox: document.getElementById('escalateVolumeCheckbox'),
-  voiceReadoutCheckbox: document.getElementById('voiceReadoutCheckbox'),
-  autoPopWindowToggle: document.getElementById('autoPopWindowToggle'),
-  autoOpenEmailToggle: document.getElementById('autoOpenEmailToggle'),
+  awaySubtitleText: document.getElementById('awaySubtitleText'),
   autoReconnectCheckbox: document.getElementById('autoReconnectCheckbox'),
-  connLostAlertToggle: document.getElementById('connLostAlertToggle'),
-  autoCopyIncidentToggle: document.getElementById('autoCopyIncidentToggle'),
-  desktopNotifCheckbox: document.getElementById('desktopNotifCheckbox'),
-  inPageBannerCheckbox: document.getElementById('inPageBannerCheckbox'),
+
   soundTypeSelect: document.getElementById('soundTypeSelect'),
   previewSoundBtn: document.getElementById('previewSoundBtn'),
   stopPreviewBtn: document.getElementById('stopPreviewBtn'),
+  volumeSlider: document.getElementById('volumeSlider'),
+  volumeValueLabel: document.getElementById('volumeValueLabel'),
+
   audioDropzone: document.getElementById('audioDropzone'),
   customAudioInput: document.getElementById('customAudioInput'),
   customAudioBar: document.getElementById('customAudioBar'),
   customAudioNameLabel: document.getElementById('customAudioNameLabel'),
   playCustomAudioBtn: document.getElementById('playCustomAudioBtn'),
   removeCustomAudioBtn: document.getElementById('removeCustomAudioBtn'),
-  volumeSlider: document.getElementById('volumeSlider'),
-  volumeValueLabel: document.getElementById('volumeValueLabel'),
-  connectionBadge: document.getElementById('connectionBadge'),
-  monitoredEmailInput: document.getElementById('monitoredEmailInput'),
-  mailProviderSelect: document.getElementById('mailProviderSelect'),
-  connectMailboxBtn: document.getElementById('connectMailboxBtn'),
-  connectionSubtext: document.getElementById('connectionSubtext'),
-  heartbeatTimeLabel: document.getElementById('heartbeatTimeLabel'),
+
   resetKeywordsBtn: document.getElementById('resetKeywordsBtn'),
   keywordInput: document.getElementById('keywordInput'),
   addKeywordBtn: document.getElementById('addKeywordBtn'),
   keywordsList: document.getElementById('keywordsList'),
-  matchModeSelect: document.getElementById('matchModeSelect'),
-  senderFilterInput: document.getElementById('senderFilterInput'),
-  unreadOnlyCheckbox: document.getElementById('unreadOnlyCheckbox'),
-  alertExistingCheckbox: document.getElementById('alertExistingCheckbox'),
-  loopSoundCheckbox: document.getElementById('loopSoundCheckbox'),
-  simulateIncidentBtn: document.getElementById('simulateIncidentBtn'),
-  clearHistoryBtn: document.getElementById('clearHistoryBtn'),
-  historyContainer: document.getElementById('historyContainer'),
-  statusIndicator: document.getElementById('statusIndicator')
+  simulateIncidentBtn: document.getElementById('simulateIncidentBtn')
 };
 
-async function saveSettings(partial) {
-  settingsState = { ...settingsState, ...partial };
-  try {
-    await chrome.storage.local.set({ settings: settingsState });
-    updateAwayModeVisuals();
-    updateActiveFeaturesCount();
-    updateStatusFooter();
-  } catch (err) {
-    console.error('Failed to save settings:', err);
-  }
-}
+let currentSettings = { ...DEFAULT_SETTINGS };
+let currentAlarmState = { active: false, incident: null };
+let currentConnection = { connected: false, openTabCount: 0, unreadCount: 0 };
 
-function updateAwayModeVisuals() {
-  const isAway = Boolean(settingsState.awayMode);
-  const subEl = document.getElementById('awaySubtitleText');
-  if (isAway) {
-    elements.awayModeCard.classList.add('away-active');
-    elements.awayModeIcon.textContent = '🌙';
-    elements.awayStatusBadge.textContent = 'AWAY • CONTINUOUS';
-    if (subEl) {
-      subEl.textContent = 'Away Mode ON: Loops alarm continuously until you click Acknowledge';
-    }
-  } else {
-    elements.awayModeCard.classList.remove('away-active');
-    elements.awayModeIcon.textContent = '💻';
-    elements.awayStatusBadge.textContent = 'NORMAL • 3x ONLY';
-    if (subEl) {
-      subEl.textContent = 'Normal Mode (Away OFF): Triggers alarm sound 3 times only then stops';
-    }
-  }
-}
+function renderConnectionStatus(conn, settings) {
+  currentConnection = conn || { connected: false, openTabCount: 0, unreadCount: 0 };
+  const unread = Number(currentConnection.unreadCount || 0);
+  els.statUnreadCount.textContent = String(unread);
 
-function updateActiveFeaturesCount() {
-  const keys = [
-    'screenStrobe',
-    'escalateVolume',
-    'voiceReadout',
-    'autoPopWindow',
-    'autoOpenEmail',
-    'autoReconnectTab',
-    'connLostAlert',
-    'autoCopyIncident',
-    'desktopNotification',
-    'inPageBanner'
-  ];
-  const activeCount = keys.filter(k => Boolean(settingsState[k])).length;
-  if (elements.activeFeaturesCountBadge) {
-    elements.activeFeaturesCountBadge.textContent = `${activeCount}/10 ON`;
-  }
-}
-
-function updateStatusFooter() {
-  if (!elements.statusIndicator) return;
-  const emailInfo = settingsState.monitoredEmail
-    ? ` (${settingsState.monitoredEmail})`
-    : '';
-  const awayInfo = settingsState.awayMode !== false ? ' • Away Mode ON' : '';
-  if (settingsState.enabled) {
-    elements.statusIndicator.textContent = `🟢 24/7 Watchdog Active${emailInfo}${awayInfo}`;
-  } else {
-    elements.statusIndicator.textContent = '⏸️ Monitoring Paused — toggle master switch above to resume';
-  }
-}
-
-function formatSecondsAgo(timestampMs) {
-  if (!timestampMs) return 'Heartbeat: waiting...';
-  const diffSec = Math.max(0, Math.round((Date.now() - timestampMs) / 1000));
-  if (diffSec < 5) return 'Heartbeat: just now';
-  if (diffSec < 60) return `Heartbeat: ${diffSec}s ago`;
-  return `Heartbeat: ${Math.round(diffSec / 60)}m ago`;
-}
-
-function renderUnreadPreview(unreadCount, unreadEmails) {
-  const count = Number(unreadCount ?? 0);
-  if (elements.statUnreadCount) {
-    elements.statUnreadCount.textContent = String(count);
-  }
-  if (elements.unreadPreviewCount) {
-    elements.unreadPreviewCount.textContent = String(count);
-  }
-  if (!elements.unreadEmailsList) return;
-
-  elements.unreadEmailsList.textContent = '';
-  const list = Array.isArray(unreadEmails) ? unreadEmails : [];
-
-  if (list.length === 0) {
-    const empty = document.createElement('div');
-    empty.className = 'history-empty';
-    empty.textContent = count > 0
-      ? `${count} unread email(s) in inbox — click to open mail tab.`
-      : 'Inbox Zero — 0 unread emails.';
-    elements.unreadEmailsList.appendChild(empty);
+  if (!settings.enabled) {
+    els.connectionBadge.textContent = 'Paused';
+    els.connectionBadge.className = 'status-pill status-off';
+    els.connectionSubtext.textContent = 'Monitoring is paused';
+    els.connectionLostPanel.classList.add('hidden');
     return;
   }
 
-  for (const item of list.slice(0, 6)) {
-    const card = document.createElement('div');
-    card.className = `unread-item${item.isVibeMatch ? ' vibe-match' : ''}`;
-    card.title = 'Click to open mail tab';
-
-    const top = document.createElement('div');
-    top.className = 'unread-item-top';
-
-    const sender = document.createElement('span');
-    sender.className = 'unread-sender';
-    sender.textContent = item.sender || 'Sender';
-    top.appendChild(sender);
-
-    if (item.isVibeMatch) {
-      const tag = document.createElement('span');
-      tag.className = 'unread-vibe-tag';
-      tag.textContent = '🚨 VIBE MATCH';
-      top.appendChild(tag);
-    }
-
-    const subj = document.createElement('div');
-    subj.className = 'unread-subject';
-    subj.textContent = item.subject || '(No Subject)';
-
-    card.appendChild(top);
-    card.appendChild(subj);
-    card.addEventListener('click', async () => {
-      await chrome.runtime.sendMessage({ type: 'FOCUS_MAIL_TAB' });
-    });
-
-    elements.unreadEmailsList.appendChild(card);
-  }
-}
-
-async function refreshConnectionStatus() {
-  try {
-    const status = await chrome.runtime.sendMessage({ type: 'GET_CONNECTION_STATUS' });
-    if (!status) return;
-
-    elements.heartbeatTimeLabel.textContent = formatSecondsAgo(status.lastHeartbeatAt);
-    renderUnreadPreview(status.unreadCount, status.unreadEmails);
-
-    if (status.connected) {
-      elements.connectionLostPanel.classList.add('hidden');
-      elements.livePulsePill.className = 'pulse-pill pulse-ok';
-      elements.livePulsePill.textContent = '● 24/7 LIVE';
-      if (elements.statHeartbeat) {
-        elements.statHeartbeat.textContent = '🟢 Live';
-        elements.statHeartbeat.style.color = '#34d399';
-      }
-
-      elements.connectionBadge.className = 'conn-badge conn-badge-ok';
-      elements.connectionBadge.textContent = `🟢 ${status.unreadCount ?? 0} Unread`;
-      const acct = status.detectedAccountEmail || status.monitoredEmail;
-      const rowInfo = status.inboxRowCount ? ` • ${status.inboxRowCount} rows armed` : '';
-      elements.connectionSubtext.textContent = acct
-        ? `24/7 watching ${acct}${rowInfo}`
-        : `24/7 watching "${(status.activeTabTitle || 'Webmail').slice(0, 30)}"${rowInfo}`;
-    } else {
-      elements.connectionLostPanel.classList.remove('hidden');
-      elements.connectionLostReason.textContent =
-        status.errorReason || 'No active Outlook Web or Gmail tab detected. On-call monitoring is interrupted!';
-
-      elements.livePulsePill.className = 'pulse-pill pulse-err';
-      elements.livePulsePill.textContent = '⚠️ LOST';
-      if (elements.statHeartbeat) {
-        elements.statHeartbeat.textContent = '🔴 Lost';
-        elements.statHeartbeat.style.color = '#f87171';
-      }
-
-      elements.connectionBadge.className = 'conn-badge conn-badge-warn';
-      elements.connectionBadge.textContent = '🔴 Connection Lost';
-      elements.connectionSubtext.textContent =
-        'Click "Connect 24/7" or "Reconnect" above to restore live monitoring.';
-    }
-  } catch (err) {
-    console.warn('Could not refresh connection status:', err);
-  }
-}
-
-async function loadCustomAudioStatus() {
-  const { customAudioName = '', customAudioDataUrl = '' } = await chrome.storage.local.get([
-    'customAudioName',
-    'customAudioDataUrl'
-  ]);
-  if (customAudioDataUrl && customAudioName) {
-    elements.customAudioBar.classList.remove('hidden');
-    elements.customAudioNameLabel.textContent = `🎵 ${customAudioName}`;
+  if (currentConnection.connected && currentConnection.openTabCount > 0) {
+    els.connectionBadge.textContent = 'Connected';
+    els.connectionBadge.className = 'status-pill status-ok';
+    const acct =
+      currentConnection.detectedAccountEmail ||
+      settings.monitoredEmail ||
+      currentConnection.activeTabTitle ||
+      'Mail tab active';
+    els.connectionSubtext.textContent = `${acct} • ${unread} unread`;
+    els.connectionLostPanel.classList.add('hidden');
   } else {
-    elements.customAudioBar.classList.add('hidden');
+    els.connectionBadge.textContent = 'Disconnected';
+    els.connectionBadge.className = 'status-pill status-err';
+    const reason =
+      currentConnection.errorReason ||
+      'Mail tab is closed — open Gmail or Outlook to monitor';
+    els.connectionSubtext.textContent = reason;
+    els.connectionLostReason.textContent = reason;
+    els.connectionLostPanel.classList.remove('hidden');
   }
 }
 
-async function handleCustomAudioFile(file) {
-  if (!file) return;
-  if (!file.type.startsWith('audio/') && !/\.(mp3|wav|ogg|m4a|aac|webm)$/i.test(file.name)) {
-    elements.statusIndicator.textContent = '⚠️ Please select a valid audio file (.mp3, .wav, .ogg, .m4a)';
-    return;
+function renderAlarmBanner(alarmState, settings) {
+  currentAlarmState = alarmState || { active: false, incident: null };
+  if (currentAlarmState.active && currentAlarmState.incident) {
+    els.activeAlarmPanel.classList.remove('hidden');
+    els.activeAlarmModeTitle.textContent = settings.awayMode
+      ? '🚨 Away Mode — Continuous Alarm'
+      : '🚨 Incident Alert (3x Ring)';
+    els.activeAlarmSubject.textContent =
+      currentAlarmState.incident.subject || '(No Subject)';
+    els.activeAlarmSender.textContent = `From: ${
+      currentAlarmState.incident.sender || 'On-Call'
+    }`;
+  } else {
+    els.activeAlarmPanel.classList.add('hidden');
   }
-
-  const reader = new FileReader();
-  reader.onload = async () => {
-    const dataUrl = reader.result;
-    await chrome.storage.local.set({
-      customAudioName: file.name,
-      customAudioDataUrl: dataUrl
-    });
-    await saveSettings({ soundType: 'custom' });
-    elements.soundTypeSelect.value = 'custom';
-    await loadCustomAudioStatus();
-    elements.statusIndicator.textContent = `✅ Loaded custom audio: ${file.name}`;
-  };
-  reader.readAsDataURL(file);
 }
 
-function renderKeywordChips() {
-  elements.keywordsList.textContent = '';
-  const keywords = Array.isArray(settingsState.keywords) ? settingsState.keywords : [];
+function renderKeywords(keywords) {
+  els.keywordsList.innerHTML = '';
+  const list = Array.isArray(keywords) && keywords.length > 0 ? keywords : DEFAULT_KEYWORDS;
 
-  if (keywords.length === 0) {
-    const emptyMsg = document.createElement('span');
-    emptyMsg.className = 'muted';
-    emptyMsg.textContent = 'No keywords added — click "Restore Preset" above.';
-    elements.keywordsList.appendChild(emptyMsg);
-    return;
-  }
-
-  for (const kw of keywords) {
+  list.forEach((kw, idx) => {
     const chip = document.createElement('span');
-    chip.className = 'keyword-chip';
+    chip.className = 'chip';
 
     const label = document.createElement('span');
     label.textContent = kw;
 
     const removeBtn = document.createElement('button');
     removeBtn.type = 'button';
-    removeBtn.className = 'keyword-chip-remove';
-    removeBtn.title = `Remove "${kw}"`;
     removeBtn.textContent = '×';
+    removeBtn.title = `Remove "${kw}"`;
     removeBtn.addEventListener('click', async () => {
-      const updated = settingsState.keywords.filter((item) => item !== kw);
-      await saveSettings({ keywords: updated });
-      renderKeywordChips();
+      const updated = list.filter((_, i) => i !== idx);
+      await saveSettings({
+        keywords: updated.length > 0 ? updated : DEFAULT_KEYWORDS
+      });
     });
 
     chip.appendChild(label);
     chip.appendChild(removeBtn);
-    elements.keywordsList.appendChild(chip);
-  }
+    els.keywordsList.appendChild(chip);
+  });
 }
 
-async function addKeywordFromInput() {
-  const raw = (elements.keywordInput.value || '').trim().toLowerCase();
-  if (!raw) return;
-
-  const newTokens = raw
-    .split(',')
-    .map((t) => t.trim())
-    .filter((t) => t.length > 0 && !settingsState.keywords.includes(t));
-
-  if (newTokens.length > 0) {
-    await saveSettings({ keywords: [...settingsState.keywords, ...newTokens] });
-    renderKeywordChips();
-  }
-  elements.keywordInput.value = '';
-}
-
-function renderActiveAlarmPanel(alarmState) {
-  if (alarmState && alarmState.active && alarmState.incident) {
-    elements.activeAlarmPanel.classList.remove('hidden');
-    elements.activeAlarmModeTitle.textContent =
-      settingsState.awayMode !== false
-        ? '🌙 AWAY MODE — CONTINUOUS ALARM'
-        : '🚨 VIBE ON-CALL PAGE ACTIVE';
-    elements.activeAlarmSubject.textContent = alarmState.incident.subject || '(No Subject)';
-    elements.activeAlarmSender.textContent = `From: ${alarmState.incident.sender || 'Vibe On Call'} (${alarmState.incident.provider || 'Webmail'})`;
+function renderCustomAudioBar(fileName) {
+  if (fileName) {
+    els.customAudioBar.classList.remove('hidden');
+    els.customAudioNameLabel.textContent = fileName;
   } else {
-    elements.activeAlarmPanel.classList.add('hidden');
+    els.customAudioBar.classList.add('hidden');
   }
 }
 
-function formatTimeShort(isoString) {
-  if (!isoString) return '';
+function renderSettings(settings) {
+  currentSettings = { ...DEFAULT_SETTINGS, ...(settings || {}) };
+
+  els.enabledToggle.checked = Boolean(currentSettings.enabled);
+  els.awayModeToggle.checked = Boolean(currentSettings.awayMode);
+  els.awaySubtitleText.textContent = currentSettings.awayMode
+    ? 'ON: Loops continuously until acknowledged'
+    : 'OFF: Rings 3 times then stops';
+  els.autoReconnectCheckbox.checked = currentSettings.autoReconnectTab !== false;
+
+  if (document.activeElement !== els.monitoredEmailInput) {
+    els.monitoredEmailInput.value = currentSettings.monitoredEmail || '';
+  }
+  els.mailProviderSelect.value = currentSettings.mailProvider || 'auto';
+  els.soundTypeSelect.value = currentSettings.soundType || 'pagerduty';
+
+  const volPct = Math.round((Number(currentSettings.volume) || 0.9) * 100);
+  els.volumeSlider.value = String(volPct);
+  els.volumeValueLabel.textContent = `${volPct}%`;
+
+  renderKeywords(currentSettings.keywords);
+}
+
+async function saveSettings(partial) {
+  const next = {
+    ...currentSettings,
+    ...partial
+  };
+  next.loopSound = Boolean(next.awayMode);
+  currentSettings = next;
+  await chrome.storage.local.set({ settings: next });
+  renderSettings(next);
+}
+
+async function refreshConnectionStatus() {
   try {
-    const d = new Date(isoString);
-    return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-  } catch (_e) {
-    return '';
-  }
-}
-
-function updateTelemetryFromHistory(history) {
-  const list = Array.isArray(history) ? history : [];
-  if (elements.statTotalPages) {
-    elements.statTotalPages.textContent = String(list.length);
-  }
-  const ackTimes = list
-    .map(i => i.responseTimeSec)
-    .filter(v => typeof v === 'number' && v > 0);
-  if (elements.statAvgAck) {
-    if (ackTimes.length > 0) {
-      const avg = Math.round(ackTimes.reduce((a, b) => a + b, 0) / ackTimes.length);
-      elements.statAvgAck.textContent = `${avg}s`;
-    } else {
-      elements.statAvgAck.textContent = '--';
+    const status = await chrome.runtime.sendMessage({ type: 'GET_CONNECTION_STATUS' });
+    if (status) {
+      renderConnectionStatus(status, currentSettings);
     }
-  }
+  } catch (_e) {}
 }
 
-function renderHistory(history) {
-  updateTelemetryFromHistory(history);
-  elements.historyContainer.textContent = '';
-  if (!Array.isArray(history) || history.length === 0) {
-    const empty = document.createElement('div');
-    empty.className = 'history-empty';
-    empty.textContent = 'No Vibe On-Call pages triggered yet.';
-    elements.historyContainer.appendChild(empty);
+async function loadState() {
+  const data = await chrome.storage.local.get([
+    'settings',
+    'alarmState',
+    'connectionHealth',
+    'customAudioName'
+  ]);
+
+  const mergedSettings = { ...DEFAULT_SETTINGS, ...(data.settings || {}) };
+  if (!mergedSettings._v27AutoReopenMigrated) {
+    mergedSettings.autoReconnectTab = true;
+    mergedSettings._v27AutoReopenMigrated = true;
+    await chrome.storage.local.set({ settings: mergedSettings });
+  }
+  renderSettings(mergedSettings);
+  renderAlarmBanner(data.alarmState || { active: false }, currentSettings);
+  renderConnectionStatus(data.connectionHealth || { connected: false }, currentSettings);
+  renderCustomAudioBar(data.customAudioName || '');
+  await refreshConnectionStatus();
+}
+
+function handleAudioFileUpload(file) {
+  if (!file) return;
+  if (!file.type.startsWith('audio/') && !/\.(mp3|wav|ogg|m4a|aac|webm)$/i.test(file.name)) {
+    return;
+  }
+  if (file.size > 8 * 1024 * 1024) {
+    alert('Please choose an audio file under 8 MB.');
     return;
   }
 
-  for (const item of history.slice(0, 8)) {
-    const row = document.createElement('div');
-    row.className = 'history-item';
-
-    const top = document.createElement('div');
-    top.className = 'history-item-top';
-
-    const provider = document.createElement('span');
-    provider.className = 'history-provider';
-    const ackBadge = item.responseTimeSec ? ` • ACK in ${item.responseTimeSec}s` : '';
-    provider.textContent = `${item.provider || 'Mail'}${item.isTest ? ' • TEST' : ''}${ackBadge}`;
-
-    const time = document.createElement('span');
-    time.className = 'history-time';
-    time.textContent = formatTimeShort(item.detectedAt);
-
-    top.appendChild(provider);
-    top.appendChild(time);
-
-    const subject = document.createElement('p');
-    subject.className = 'history-subject';
-    subject.textContent = item.subject || '(No Subject)';
-
-    const sender = document.createElement('p');
-    sender.className = 'history-sender';
-    sender.textContent = `From: ${item.sender || 'Vibe On Call'}`;
-
-    row.appendChild(top);
-    row.appendChild(subject);
-    row.appendChild(sender);
-    elements.historyContainer.appendChild(row);
-  }
-}
-
-function populateFormFromSettings() {
-  elements.enabledToggle.checked = settingsState.enabled !== false;
-  elements.awayModeToggle.checked = Boolean(settingsState.awayMode);
-
-  elements.screenStrobeToggle.checked = settingsState.screenStrobe !== false;
-  elements.escalateVolumeCheckbox.checked = settingsState.escalateVolume !== false;
-  elements.voiceReadoutCheckbox.checked = Boolean(settingsState.voiceReadout);
-  elements.autoPopWindowToggle.checked = settingsState.autoPopWindow !== false;
-  elements.autoOpenEmailToggle.checked = settingsState.autoOpenEmail !== false;
-  elements.autoReconnectCheckbox.checked = Boolean(settingsState.autoReconnectTab);
-  elements.connLostAlertToggle.checked = settingsState.connLostAlert !== false;
-  elements.autoCopyIncidentToggle.checked = Boolean(settingsState.autoCopyIncident);
-  elements.desktopNotifCheckbox.checked = settingsState.desktopNotification !== false;
-  elements.inPageBannerCheckbox.checked = settingsState.inPageBanner !== false;
-
-  elements.monitoredEmailInput.value = settingsState.monitoredEmail || '';
-  elements.mailProviderSelect.value = settingsState.mailProvider || 'auto';
-  elements.matchModeSelect.value = settingsState.matchMode || 'smart';
-  elements.senderFilterInput.value = settingsState.senderFilter || '';
-  elements.unreadOnlyCheckbox.checked = Boolean(settingsState.unreadOnly);
-  elements.alertExistingCheckbox.checked = settingsState.alertOnExistingUnread !== false;
-  elements.soundTypeSelect.value = settingsState.soundType || 'pagerduty';
-
-  const volPercent = Math.round((settingsState.volume ?? 0.9) * 100);
-  elements.volumeSlider.value = String(volPercent);
-  elements.volumeValueLabel.textContent = `${volPercent}%`;
-
-  elements.loopSoundCheckbox.checked = settingsState.loopSound !== false;
-
-  updateAwayModeVisuals();
-  updateActiveFeaturesCount();
-  renderKeywordChips();
-  updateStatusFooter();
+  const reader = new FileReader();
+  reader.onload = async () => {
+    const dataUrl = String(reader.result || '');
+    if (!dataUrl.startsWith('data:')) return;
+    await chrome.storage.local.set({
+      customAudioDataUrl: dataUrl,
+      customAudioName: file.name
+    });
+    renderCustomAudioBar(file.name);
+    await saveSettings({ soundType: 'custom' });
+  };
+  reader.readAsDataURL(file);
 }
 
 function bindEvents() {
-  elements.enabledToggle.addEventListener('change', async (e) => {
-    await saveSettings({ enabled: e.target.checked });
+  els.enabledToggle.addEventListener('change', async () => {
+    const enabled = els.enabledToggle.checked;
+    await saveSettings({ enabled });
+    if (!enabled) {
+      await chrome.runtime.sendMessage({ type: 'ACKNOWLEDGE_ALARM' });
+    }
+    await refreshConnectionStatus();
   });
 
-  elements.quickBreakBtn.addEventListener('click', async () => {
-    await chrome.runtime.sendMessage({ type: 'PAUSE_FOR_MINUTES', minutes: 15 });
-    settingsState.enabled = false;
-    elements.enabledToggle.checked = false;
-    elements.quickBreakBtn.textContent = '⏸️ Paused 15m';
-    updateStatusFooter();
+  els.awayModeToggle.addEventListener('change', () => {
+    saveSettings({ awayMode: els.awayModeToggle.checked });
   });
 
-  elements.awayModeToggle.addEventListener('change', async (e) => {
-    await saveSettings({ awayMode: e.target.checked });
+  els.autoReconnectCheckbox.addEventListener('change', () => {
+    saveSettings({ autoReconnectTab: els.autoReconnectCheckbox.checked });
   });
 
-  // 10 Smart Feature ON / OFF Toggles
-  elements.screenStrobeToggle.addEventListener('change', async (e) => {
-    await saveSettings({ screenStrobe: e.target.checked });
+  let emailTimer = null;
+  els.monitoredEmailInput.addEventListener('input', () => {
+    clearTimeout(emailTimer);
+    emailTimer = setTimeout(() => {
+      saveSettings({ monitoredEmail: els.monitoredEmailInput.value.trim() });
+    }, 250);
   });
 
-  elements.escalateVolumeCheckbox.addEventListener('change', async (e) => {
-    await saveSettings({ escalateVolume: e.target.checked });
+  els.mailProviderSelect.addEventListener('change', () => {
+    saveSettings({ mailProvider: els.mailProviderSelect.value });
   });
 
-  elements.voiceReadoutCheckbox.addEventListener('change', async (e) => {
-    await saveSettings({ voiceReadout: e.target.checked });
-  });
+  const handleConnect = async () => {
+    const email = els.monitoredEmailInput.value.trim();
+    const provider = els.mailProviderSelect.value;
+    await saveSettings({ monitoredEmail: email, mailProvider: provider });
+    await chrome.runtime.sendMessage({
+      type: 'CONNECT_MAILBOX',
+      email,
+      provider
+    });
+    setTimeout(refreshConnectionStatus, 400);
+  };
 
-  elements.autoPopWindowToggle.addEventListener('change', async (e) => {
-    await saveSettings({ autoPopWindow: e.target.checked });
-  });
+  els.connectMailboxBtn.addEventListener('click', handleConnect);
+  els.reconnectNowBtn.addEventListener('click', handleConnect);
 
-  elements.autoOpenEmailToggle.addEventListener('change', async (e) => {
-    await saveSettings({ autoOpenEmail: e.target.checked });
-  });
-
-  elements.autoReconnectCheckbox.addEventListener('change', async (e) => {
-    await saveSettings({ autoReconnectTab: e.target.checked });
-  });
-
-  elements.connLostAlertToggle.addEventListener('change', async (e) => {
-    await saveSettings({ connLostAlert: e.target.checked });
-  });
-
-  elements.autoCopyIncidentToggle.addEventListener('change', async (e) => {
-    await saveSettings({ autoCopyIncident: e.target.checked });
-  });
-
-  elements.desktopNotifCheckbox.addEventListener('change', async (e) => {
-    await saveSettings({ desktopNotification: e.target.checked });
-  });
-
-  elements.inPageBannerCheckbox.addEventListener('change', async (e) => {
-    await saveSettings({ inPageBanner: e.target.checked });
-  });
-
-  // Custom Audio Drag & Drop Box Events
-  elements.audioDropzone.addEventListener('click', () => {
-    elements.customAudioInput.click();
-  });
-
-  elements.customAudioInput.addEventListener('change', async (e) => {
-    const file = e.target.files && e.target.files[0];
-    if (file) {
-      await handleCustomAudioFile(file);
+  els.checkMailNowBtn.addEventListener('click', async () => {
+    const status = await chrome.runtime.sendMessage({ type: 'CHECK_MAIL_NOW' });
+    if (status) {
+      renderConnectionStatus(status, currentSettings);
     }
   });
 
-  elements.audioDropzone.addEventListener('dragover', (e) => {
-    e.preventDefault();
-    elements.audioDropzone.classList.add('drag-over');
+  els.ackAlarmBtn.addEventListener('click', async () => {
+    await chrome.runtime.sendMessage({ type: 'ACKNOWLEDGE_ALARM' });
+    renderAlarmBanner({ active: false, incident: null }, currentSettings);
   });
 
-  elements.audioDropzone.addEventListener('dragleave', () => {
-    elements.audioDropzone.classList.remove('drag-over');
+  els.openMailTabBtn.addEventListener('click', async () => {
+    const tabId = currentAlarmState.incident ? currentAlarmState.incident.tabId : null;
+    const windowId = currentAlarmState.incident ? currentAlarmState.incident.windowId : null;
+    await chrome.runtime.sendMessage({ type: 'ACKNOWLEDGE_ALARM' });
+    await chrome.runtime.sendMessage({ type: 'FOCUS_MAIL_TAB', tabId, windowId });
   });
 
-  elements.audioDropzone.addEventListener('drop', async (e) => {
-    e.preventDefault();
-    elements.audioDropzone.classList.remove('drag-over');
-    const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
-    if (file) {
-      await handleCustomAudioFile(file);
+  els.soundTypeSelect.addEventListener('change', () => {
+    saveSettings({ soundType: els.soundTypeSelect.value });
+  });
+
+  els.volumeSlider.addEventListener('input', () => {
+    const pct = Number(els.volumeSlider.value) || 90;
+    els.volumeValueLabel.textContent = `${pct}%`;
+  });
+
+  els.volumeSlider.addEventListener('change', () => {
+    const pct = Number(els.volumeSlider.value) || 90;
+    saveSettings({ volume: pct / 100 });
+  });
+
+  els.previewSoundBtn.addEventListener('click', async () => {
+    els.previewSoundBtn.classList.add('hidden');
+    els.stopPreviewBtn.classList.remove('hidden');
+    await chrome.runtime.sendMessage({
+      type: 'PREVIEW_SOUND',
+      soundType: els.soundTypeSelect.value,
+      volume: (Number(els.volumeSlider.value) || 90) / 100
+    });
+    setTimeout(() => {
+      els.stopPreviewBtn.classList.add('hidden');
+      els.previewSoundBtn.classList.remove('hidden');
+    }, 4000);
+  });
+
+  els.stopPreviewBtn.addEventListener('click', async () => {
+    await chrome.runtime.sendMessage({ type: 'STOP_SOUND' });
+    els.stopPreviewBtn.classList.add('hidden');
+    els.previewSoundBtn.classList.remove('hidden');
+  });
+
+  els.audioDropzone.addEventListener('click', () => {
+    els.customAudioInput.click();
+  });
+
+  els.customAudioInput.addEventListener('change', () => {
+    if (els.customAudioInput.files && els.customAudioInput.files[0]) {
+      handleAudioFileUpload(els.customAudioInput.files[0]);
+      els.customAudioInput.value = '';
     }
   });
 
-  elements.playCustomAudioBtn.addEventListener('click', async () => {
-    elements.stopPreviewBtn.classList.remove('hidden');
+  els.audioDropzone.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    els.audioDropzone.classList.add('drag-over');
+  });
+
+  els.audioDropzone.addEventListener('dragleave', () => {
+    els.audioDropzone.classList.remove('drag-over');
+  });
+
+  els.audioDropzone.addEventListener('drop', (e) => {
+    e.preventDefault();
+    els.audioDropzone.classList.remove('drag-over');
+    if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]) {
+      handleAudioFileUpload(e.dataTransfer.files[0]);
+    }
+  });
+
+  els.playCustomAudioBtn.addEventListener('click', async () => {
     await chrome.runtime.sendMessage({
       type: 'PREVIEW_SOUND',
       soundType: 'custom',
-      volume: settingsState.volume ?? 0.9
+      volume: (Number(els.volumeSlider.value) || 90) / 100
     });
   });
 
-  elements.removeCustomAudioBtn.addEventListener('click', async () => {
-    await chrome.storage.local.remove(['customAudioName', 'customAudioDataUrl']);
-    if (settingsState.soundType === 'custom') {
+  els.removeCustomAudioBtn.addEventListener('click', async () => {
+    await chrome.storage.local.remove(['customAudioDataUrl', 'customAudioName']);
+    renderCustomAudioBar('');
+    if (currentSettings.soundType === 'custom') {
       await saveSettings({ soundType: 'pagerduty' });
-      elements.soundTypeSelect.value = 'pagerduty';
     }
-    await loadCustomAudioStatus();
   });
 
-  elements.monitoredEmailInput.addEventListener('input', async (e) => {
-    await saveSettings({ monitoredEmail: e.target.value.trim() });
-  });
-
-  elements.mailProviderSelect.addEventListener('change', async (e) => {
-    await saveSettings({ mailProvider: e.target.value });
-  });
-
-  const handleConnectMailbox = async () => {
-    const email = (elements.monitoredEmailInput.value || '').trim();
-    const provider = elements.mailProviderSelect.value || 'auto';
-    await saveSettings({ monitoredEmail: email, mailProvider: provider });
-    try {
-      await chrome.runtime.sendMessage({
-        type: 'CONNECT_MAILBOX',
-        email,
-        provider
-      });
-      await refreshConnectionStatus();
-    } catch (err) {
-      console.error('Error connecting mailbox:', err);
+  const handleAddKeyword = async () => {
+    const val = els.keywordInput.value.trim().toLowerCase();
+    if (!val) return;
+    const list = Array.isArray(currentSettings.keywords)
+      ? [...currentSettings.keywords]
+      : [...DEFAULT_KEYWORDS];
+    if (!list.some((k) => k.toLowerCase() === val)) {
+      list.push(val);
+      await saveSettings({ keywords: list });
     }
+    els.keywordInput.value = '';
   };
 
-  elements.connectMailboxBtn.addEventListener('click', handleConnectMailbox);
-  elements.reconnectNowBtn.addEventListener('click', handleConnectMailbox);
-
-  if (elements.checkMailNowBtn) {
-    elements.checkMailNowBtn.addEventListener('click', async () => {
-      elements.checkMailNowBtn.textContent = '⏳ Checking...';
-      const status = await chrome.runtime.sendMessage({ type: 'CHECK_MAIL_NOW' });
-      if (status) {
-        renderUnreadPreview(status.unreadCount, status.unreadEmails);
-      }
-      await refreshConnectionStatus();
-      setTimeout(() => {
-        elements.checkMailNowBtn.textContent = '🔄 Check Now';
-      }, 600);
-    });
-  }
-
-  elements.addKeywordBtn.addEventListener('click', async () => {
-    await addKeywordFromInput();
-  });
-
-  elements.keywordInput.addEventListener('keydown', async (e) => {
+  els.addKeywordBtn.addEventListener('click', handleAddKeyword);
+  els.keywordInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
       e.preventDefault();
-      await addKeywordFromInput();
+      handleAddKeyword();
     }
   });
 
-  elements.resetKeywordsBtn.addEventListener('click', async () => {
-    await saveSettings({
-      keywords: [...DEFAULT_KEYWORDS],
-      matchMode: 'smart'
+  els.resetKeywordsBtn.addEventListener('click', () => {
+    saveSettings({ keywords: [...DEFAULT_KEYWORDS] });
+  });
+
+  els.simulateIncidentBtn.addEventListener('click', async () => {
+    await chrome.runtime.sendMessage({
+      type: 'INCIDENT_DETECTED',
+      payload: {
+        id: `test-${Date.now()}`,
+        isTest: true,
+        subject: '[Vibe On Call] You are being paged — Cibranium Labs Incident',
+        sender: 'Vibe On Call <alerts@cibraniumlabs.com>',
+        snippet: 'vibe on call you are being paged — cibranium labs production alert',
+        provider: 'Test',
+        matchedKeywords: DEFAULT_KEYWORDS
+      }
     });
-    elements.matchModeSelect.value = 'smart';
-    renderKeywordChips();
   });
 
-  elements.matchModeSelect.addEventListener('change', async (e) => {
-    await saveSettings({ matchMode: e.target.value });
-  });
-
-  elements.senderFilterInput.addEventListener('input', async (e) => {
-    await saveSettings({ senderFilter: e.target.value });
-  });
-
-  elements.unreadOnlyCheckbox.addEventListener('change', async (e) => {
-    await saveSettings({ unreadOnly: e.target.checked });
-  });
-
-  elements.alertExistingCheckbox.addEventListener('change', async (e) => {
-    await saveSettings({ alertOnExistingUnread: e.target.checked });
-  });
-
-  elements.soundTypeSelect.addEventListener('change', async (e) => {
-    await saveSettings({ soundType: e.target.value });
-  });
-
-  elements.volumeSlider.addEventListener('input', async (e) => {
-    const pct = Number(e.target.value) || 90;
-    elements.volumeValueLabel.textContent = `${pct}%`;
-    await saveSettings({ volume: pct / 100 });
-  });
-
-  elements.loopSoundCheckbox.addEventListener('change', async (e) => {
-    await saveSettings({ loopSound: e.target.checked });
-  });
-
-  elements.previewSoundBtn.addEventListener('click', async () => {
-    try {
-      elements.stopPreviewBtn.classList.remove('hidden');
-      await chrome.runtime.sendMessage({
-        type: 'PREVIEW_SOUND',
-        soundType: settingsState.soundType || 'pagerduty',
-        volume: settingsState.volume ?? 0.9
-      });
-    } catch (err) {
-      console.error('Preview sound failed:', err);
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== 'local') return;
+    if (changes.settings && changes.settings.newValue) {
+      renderSettings(changes.settings.newValue);
+    }
+    if (changes.alarmState && changes.alarmState.newValue) {
+      renderAlarmBanner(changes.alarmState.newValue, currentSettings);
+    }
+    if (changes.connectionHealth && changes.connectionHealth.newValue) {
+      renderConnectionStatus(changes.connectionHealth.newValue, currentSettings);
     }
   });
 
-  elements.stopPreviewBtn.addEventListener('click', async () => {
-    elements.stopPreviewBtn.classList.add('hidden');
-    await chrome.runtime.sendMessage({ type: 'STOP_SOUND' });
-  });
-
-  elements.ackAlarmBtn.addEventListener('click', async () => {
-    try {
-      await chrome.runtime.sendMessage({ type: 'ACKNOWLEDGE_ALARM' });
-    } catch (err) {
-      console.error('Error acknowledging alarm:', err);
-    }
-  });
-
-  elements.snoozeAlarmBtn.addEventListener('click', async () => {
-    try {
-      await chrome.runtime.sendMessage({ type: 'SNOOZE_ALARM', minutes: 2 });
-    } catch (err) {
-      console.error('Error snoozing alarm:', err);
-    }
-  });
-
-  elements.openMailTabBtn.addEventListener('click', async () => {
-    try {
-      await chrome.runtime.sendMessage({ type: 'FOCUS_MAIL_TAB' });
-    } catch (err) {
-      console.error('Error focusing mail tab:', err);
-    }
-  });
-
-  elements.simulateIncidentBtn.addEventListener('click', async () => {
-    try {
-      const kws =
-        Array.isArray(settingsState.keywords) && settingsState.keywords.length > 0
-          ? settingsState.keywords
-          : DEFAULT_KEYWORDS;
-      await chrome.runtime.sendMessage({
-        type: 'INCIDENT_DETECTED',
-        payload: {
-          id: `test-incident-${Date.now()}`,
-          subject: 'Vibe On Call: You are being paged — Cibranium Labs',
-          sender: 'Vibe On Call <notifications@cibraniumlabs.com>',
-          snippet: 'From Vibe On Call: You are being paged for an incident at Cibranium Labs.',
-          provider: 'Simulation',
-          accountEmail: settingsState.monitoredEmail || '',
-          matchedKeywords: kws,
-          isTest: true
-        }
-      });
-    } catch (err) {
-      console.error('Error simulating incident:', err);
-    }
-  });
-
-  elements.clearHistoryBtn.addEventListener('click', async () => {
-    try {
-      await chrome.runtime.sendMessage({ type: 'CLEAR_HISTORY', resetSeen: true });
-      renderHistory([]);
-    } catch (err) {
-      console.error('Error clearing history:', err);
-    }
-  });
+  // Poll connection health while popup is open so tab close/reopen updates live
+  setInterval(refreshConnectionStatus, 2000);
 }
 
-document.addEventListener('DOMContentLoaded', async () => {
-  try {
-    const stored = await chrome.storage.local.get([
-      'settings',
-      'alarmState',
-      'incidentHistory'
-    ]);
-
-    if (stored.settings) {
-      settingsState = { ...DEFAULT_SETTINGS, ...stored.settings };
-      if (!stored.settings.soundType || stored.settings.soundType === 'siren') {
-        settingsState.soundType = 'pagerduty';
-      }
-    }
-
-    populateFormFromSettings();
-    await loadCustomAudioStatus();
-    renderActiveAlarmPanel(stored.alarmState || { active: false });
-    renderHistory(stored.incidentHistory || []);
-    bindEvents();
-    await refreshConnectionStatus();
-  } catch (err) {
-    console.error('Failed to initialize popup:', err);
-  }
-});
-
-chrome.storage.onChanged.addListener((changes, areaName) => {
-  if (areaName !== 'local') return;
-
-  if (changes.alarmState) {
-    renderActiveAlarmPanel(changes.alarmState.newValue);
-  }
-  if (changes.incidentHistory) {
-    renderHistory(changes.incidentHistory.newValue || []);
-  }
-  if (changes.connectionHealth || changes.detectedAccountEmail) {
-    refreshConnectionStatus();
-  }
+document.addEventListener('DOMContentLoaded', () => {
+  bindEvents();
+  loadState();
 });
