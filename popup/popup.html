@@ -32,8 +32,12 @@
     </div>
   </header>
 
-  <!-- Live Telemetry Strip -->
+  <!-- Live Telemetry Strip (with Checker Plus Unread Counter) -->
   <section class="telemetry-strip">
+    <div class="stat-box stat-box-unread">
+      <span class="stat-val" id="statUnreadCount">0</span>
+      <span class="stat-lbl">Unread Mails</span>
+    </div>
     <div class="stat-box">
       <span class="stat-val" id="statTotalPages">0</span>
       <span class="stat-lbl">Pages Caught</span>
@@ -325,6 +329,19 @@
         <div class="telemetry-row">
           <span id="connectionSubtext" class="helper-text">Checking active mailbox tabs...</span>
           <span id="heartbeatTimeLabel" class="heartbeat-tag">Heartbeat: --</span>
+        </div>
+      </div>
+
+      <!-- Checker Plus Style Live Unread Inbox Preview -->
+      <div class="unread-preview-box">
+        <div class="unread-preview-header">
+          <span class="unread-preview-title">📬 Live Unread Inbox (<span id="unreadPreviewCount">0</span>)</span>
+          <button type="button" id="checkMailNowBtn" class="mini-btn" title="Check inbox for unread emails now">
+            🔄 Check Now
+          </button>
+        </div>
+        <div id="unreadEmailsList" class="unread-emails-list">
+          <div class="history-empty">No unread emails detected.</div>
         </div>
       </div>
     </section>
