@@ -47,6 +47,8 @@ const els = {
   ackAlarmBtn: document.getElementById('ackAlarmBtn'),
   openMailTabBtn: document.getElementById('openMailTabBtn'),
 
+  statUnreadCount: document.getElementById('statUnreadCount'),
+  checkMailNowBtn: document.getElementById('checkMailNowBtn'),
   monitoredEmailInput: document.getElementById('monitoredEmailInput'),
   mailProviderSelect: document.getElementById('mailProviderSelect'),
   connectMailboxBtn: document.getElementById('connectMailboxBtn'),
@@ -82,7 +84,11 @@ let currentAlarmState = { active: false, incident: null };
 let currentConnection = { connected: false, openTabCount: 0 };
 
 function renderConnectionStatus(conn, settings) {
-  currentConnection = conn || { connected: false, openTabCount: 0 };
+  currentConnection = conn || { connected: false, openTabCount: 0, unreadCount: 0 };
+  const unread = Number(currentConnection.unreadCount || 0);
+  if (els.statUnreadCount) {
+    els.statUnreadCount.textContent = String(unread);
+  }
 
   if (!settings.enabled) {
     els.connectionBadge.textContent = 'Paused';
@@ -98,8 +104,8 @@ function renderConnectionStatus(conn, settings) {
     const acct =
       currentConnection.detectedAccountEmail ||
       settings.monitoredEmail ||
-      '24/7 Mail Tab Active';
-    els.connectionSubtext.textContent = acct;
+      'Mail Tab Active';
+    els.connectionSubtext.textContent = `${acct} • ${unread} unread`;
     els.connectionLostPanel.classList.add('hidden');
   } else {
     els.connectionBadge.textContent = 'Disconnected';
@@ -321,6 +327,15 @@ function bindEvents() {
 
   els.connectMailboxBtn.addEventListener('click', handleConnect);
   els.reconnectNowBtn.addEventListener('click', handleConnect);
+
+  if (els.checkMailNowBtn) {
+    els.checkMailNowBtn.addEventListener('click', async () => {
+      const status = await chrome.runtime.sendMessage({ type: 'CHECK_MAIL_NOW' });
+      if (status) {
+        renderConnectionStatus(status, currentSettings);
+      }
+    });
+  }
 
   els.ackAlarmBtn.addEventListener('click', async () => {
     await chrome.runtime.sendMessage({ type: 'ACKNOWLEDGE_ALARM' });
