@@ -48,6 +48,7 @@
 
   const seenDomElements = new WeakSet();
   const baselineKeyCounts = new Map();
+  const baselineUnreadKeyCounts = new Map();
   const baselineRowKeys = new Set();
   let lastTriggerTimeMs = 0;
 
@@ -211,12 +212,27 @@
   }
 
   function extractGmailRowData(row) {
+    // Strictly check Gmail's unread row class (.zE) or unread sender class (.zF) so Drafts/bold snippets never cause false unread counts
     const isUnread =
       row.classList.contains('zE') ||
-      row.querySelector('.zF, b') !== null ||
+      row.querySelector('.zF') !== null ||
       Boolean(row.getAttribute('aria-label') && row.getAttribute('aria-label').toLowerCase().includes('unread'));
 
-    const senderNodes = row.querySelectorAll('.yW [email], .zF, .yX span[email], .yW span');
+    const lastMsgEl = row.querySelector('[data-legacy-last-message-id], [data-message-id], [data-thread-id]');
+    const msgId = lastMsgEl
+      ? (
+          lastMsgEl.getAttribute('data-legacy-last-message-id') ||
+          lastMsgEl.getAttribute('data-message-id') ||
+          lastMsgEl.getAttribute('data-thread-id') ||
+          ''
+        )
+      : '';
+    const threadCountEl = row.querySelector('.bx0, .lj');
+    const threadCount = threadCountEl ? (threadCountEl.textContent || '').trim() : '';
+    const timeEl = row.querySelector('td.xW span[title], td.xW span');
+    const timeStamp = timeEl ? (timeEl.getAttribute('title') || timeEl.textContent || '').trim() : '';
+
+    const senderNodes = row.querySelectorAll('.yW [email], .zF, .yP, .yX span[email], .yW span');
     const senderParts = [];
     for (const node of senderNodes) {
       const name = (node.textContent || '').trim();
@@ -235,6 +251,9 @@
     return {
       element: row,
       isUnread,
+      msgId,
+      threadCount,
+      timeStamp,
       sender,
       subject,
       snippet,
@@ -307,15 +326,17 @@
 
   function computeContentKey(provider, el, emailData) {
     const domId =
+      emailData.msgId ||
       el.getAttribute('data-convid') ||
       el.getAttribute('data-legacy-last-message-id') ||
       el.getAttribute('data-message-id') ||
-      el.getAttribute('id') ||
       '';
+    const threadCount = emailData.threadCount || '';
+    const timeStamp = emailData.timeStamp || '';
     const normSender = normalizeForMatch(emailData.sender).replace(/^unread\s+/, '').slice(0, 40);
     const normSubj = normalizeForMatch(emailData.subject).replace(/^unread\s+/, '').slice(0, 80);
     const normSnip = normalizeForMatch(emailData.snippet).replace(/^unread\s+/, '').slice(0, 60);
-    return `${provider}|${domId}|${normSender}|${normSubj}|${normSnip}`;
+    return `${provider}|${domId}|${threadCount}|${timeStamp}|${normSender}|${normSubj}|${normSnip}`;
   }
 
   function evaluateEmailMatch(emailData, settings) {
@@ -497,22 +518,29 @@
     if (elements.length === 0) return false;
 
     const tempCounts = new Map();
+    const tempUnreadCounts = new Map();
     let unreadRowsInView = 0;
 
     for (const el of elements) {
       seenDomElements.add(el);
       const emailData = provider === 'Gmail' ? extractGmailRowData(el) : extractOutlookRowData(el);
-      if (emailData.isUnread) unreadRowsInView++;
       const key = computeContentKey(provider, el, emailData);
       baselineRowKeys.add(key);
       tempCounts.set(key, (tempCounts.get(key) || 0) + 1);
+      if (emailData.isUnread) {
+        unreadRowsInView++;
+        tempUnreadCounts.set(key, (tempUnreadCounts.get(key) || 0) + 1);
+      }
     }
 
+    baselineKeyCounts.clear();
     for (const [k, cnt] of tempCounts.entries()) {
-      const prev = baselineKeyCounts.get(k) || 0;
-      if (cnt > prev) {
-        baselineKeyCounts.set(k, cnt);
-      }
+      baselineKeyCounts.set(k, cnt);
+    }
+
+    baselineUnreadKeyCounts.clear();
+    for (const [k, cnt] of tempUnreadCounts.entries()) {
+      baselineUnreadKeyCounts.set(k, cnt);
     }
 
     lastDetectedUnreadCount = extractExactUnreadCount(provider, unreadRowsInView);
@@ -539,8 +567,6 @@
       lastCandidateCount = elements.length;
       if (elements.length === 0) return;
 
-      // Checker Plus Unread Count Detection:
-      // Check if the total unread email count in the inbox just increased!
       let unreadRowsInView = 0;
       for (let j = 0; j < Math.min(elements.length, 25); j++) {
         const d = provider === 'Gmail' ? extractGmailRowData(elements[j]) : extractOutlookRowData(elements[j]);
@@ -552,6 +578,7 @@
       lastDetectedUnreadCount = currentUnreadCount;
 
       const currentScanKeyCounts = new Map();
+      const currentScanUnreadKeyCounts = new Map();
       let triggeredMatch = null;
 
       for (let i = 0; i < elements.length; i++) {
@@ -563,16 +590,19 @@
         const newCountForThisKey = (currentScanKeyCounts.get(key) || 0) + 1;
         currentScanKeyCounts.set(key, newCountForThisKey);
 
+        const newUnreadForThisKey = emailData.isUnread
+          ? (currentScanUnreadKeyCounts.get(key) || 0) + 1
+          : (currentScanUnreadKeyCounts.get(key) || 0);
+        if (emailData.isUnread) {
+          currentScanUnreadKeyCounts.set(key, newUnreadForThisKey);
+        }
+
         const isToast = el.getAttribute('role') === 'alert';
-        const isInTopInboxZone = i < 6 || isToast;
+        const isInTopInboxZone = i < 8 || isToast;
 
         if (!isInTopInboxZone) {
           seenDomElements.add(el);
           baselineRowKeys.add(key);
-          const prevMax = baselineKeyCounts.get(key) || 0;
-          if (newCountForThisKey > prevMax) {
-            baselineKeyCounts.set(key, newCountForThisKey);
-          }
           continue;
         }
 
@@ -580,21 +610,23 @@
         seenDomElements.add(el);
 
         const prevKnownCount = baselineKeyCounts.get(key) || 0;
+        const prevKnownUnreadCount = baselineUnreadKeyCounts.get(key) || 0;
+
+        // Trigger whenever:
+        // 1. An unread email with this key has more unread instances than were in the inbox on the previous scan (handles repeated emails from the same sender with the same keywords!)
+        // 2. Total copies of this email row in the inbox increased
+        // 3. A brand-new message ID / thread count / timestamp key appeared
+        // 4. Total inbox unread count jumped and the top row (i <= 1) is unread
+        const isNewUnreadInstance = emailData.isUnread && newUnreadForThisKey > prevKnownUnreadCount;
+        const isAdditionalCopyOfSameEmail = newCountForThisKey > prevKnownCount && (!wasElementAlreadySeen || emailData.isUnread);
         const isBrandNewKey = !baselineRowKeys.has(key);
-        const isAdditionalCopyOfSameEmail = newCountForThisKey > prevKnownCount && !wasElementAlreadySeen;
-        // Also trigger if the inbox unread count just jumped up AND the very top row (i === 0 or i === 1) is unread and matches!
         const isTopRowOnUnreadJump = unreadCountIncreased && i <= 1 && emailData.isUnread;
 
-        if (!isBrandNewKey && !isAdditionalCopyOfSameEmail && !isTopRowOnUnreadJump) {
+        if (!isNewUnreadInstance && !isAdditionalCopyOfSameEmail && !isBrandNewKey && !isTopRowOnUnreadJump) {
           continue;
         }
 
         baselineRowKeys.add(key);
-        if (newCountForThisKey > prevKnownCount) {
-          baselineKeyCounts.set(key, newCountForThisKey);
-        } else {
-          baselineKeyCounts.set(key, prevKnownCount + 1);
-        }
 
         const { matched, matchedKeywords } = evaluateEmailMatch(emailData, currentSettings);
         if (matched && !triggeredMatch) {
@@ -605,7 +637,17 @@
         }
       }
 
-      // Send updated unread count to service worker so badge stays live like Checker Plus
+      // Sync baseline counts to the current visible inbox state so once an email is read or deleted, the next identical email from the same sender will always trigger!
+      baselineKeyCounts.clear();
+      for (const [k, cnt] of currentScanKeyCounts.entries()) {
+        baselineKeyCounts.set(k, cnt);
+      }
+      baselineUnreadKeyCounts.clear();
+      for (const [k, cnt] of currentScanUnreadKeyCounts.entries()) {
+        baselineUnreadKeyCounts.set(k, cnt);
+      }
+
+      // Send updated unread count to service worker so badge stays live
       sendHeartbeatPing();
 
       if (triggeredMatch && Date.now() - lastTriggerTimeMs > 5000) {
