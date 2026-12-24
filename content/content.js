@@ -1,7 +1,4 @@
-// Content Script for Vibe Incident Email Alerter v2.5 (Chrome & Edge)
-// Uses v2.2's proven row selectors + Baseline Snapshot & Occurrence Counting:
-// - Never triggers when opening, refreshing, hovering, or clicking existing emails.
-// - Always triggers immediately when a new matching email arrives in the inbox.
+// Content Script for Vibe Incident Email Alerter v2.6 (Checker Plus Unread Monitor + Instant Keyword Trigger)
 (() => {
   if (window.__vibeContentScriptLoaded) return;
   window.__vibeContentScriptLoaded = true;
@@ -45,16 +42,13 @@
   let lastMatchedElement = null;
   let heartbeatIntervalId = null;
   let pollScanIntervalId = null;
-  let lastCandidateCount = 0;
 
-  // Baseline tracking (in-memory for this tab session):
-  // 1) seenDomElements: every DOM element that existed during initial load or has already been evaluated
+  let lastCandidateCount = 0;
+  let lastDetectedUnreadCount = null; // Tracks unread count like Checker Plus!
+
   const seenDomElements = new WeakSet();
-  // 2) baselineKeyCounts: key -> count of matching rows with that key already seen
   const baselineKeyCounts = new Map();
-  // 3) baselineRowKeys: set of all row keys seen so far
   const baselineRowKeys = new Set();
-  // 4) lastTriggerTime: cooldown so a single arriving email doesn't fire multiple times in the same 6s window
   let lastTriggerTimeMs = 0;
 
   let fallbackAudioEl = null;
@@ -104,6 +98,59 @@
     return '';
   }
 
+  // Extract the exact total Unread Email Count from Gmail or Outlook Web (Checker Plus style)
+  function extractExactUnreadCount(provider, unreadRowsCount) {
+    const title = document.title || '';
+
+    if (provider === 'Gmail') {
+      // 1. Check Gmail tab title: "Inbox (12) - user@gmail.com - Gmail"
+      const titleMatch = title.match(/Inbox\s*\((\d[\d,]*)\)/i) || title.match(/\((\d[\d,]*)\)/);
+      if (titleMatch) {
+        const parsed = parseInt(titleMatch[1].replace(/,/g, ''), 10);
+        if (!Number.isNaN(parsed)) return parsed;
+      }
+
+      // 2. Check Gmail left sidebar Inbox badge (.bsU inside Inbox nav item)
+      const inboxNav = document.querySelector('a[href*="#inbox"][aria-label], [data-tooltip*="Inbox" i]');
+      if (inboxNav) {
+        const aria = inboxNav.getAttribute('aria-label') || '';
+        const ariaMatch = aria.match(/(\d[\d,]*)\s+unread/i);
+        if (ariaMatch) {
+          const parsed = parseInt(ariaMatch[1].replace(/,/g, ''), 10);
+          if (!Number.isNaN(parsed)) return parsed;
+        }
+        const badgeEl = inboxNav.closest('.aim')?.querySelector('.bsU') || document.querySelector('.aim .aio .bsU');
+        if (badgeEl && badgeEl.textContent) {
+          const parsed = parseInt(badgeEl.textContent.replace(/,/g, '').trim(), 10);
+          if (!Number.isNaN(parsed)) return parsed;
+        }
+      }
+    } else {
+      // Outlook Web:
+      // 1. Check Outlook left folder pane Inbox item aria-label ("Inbox 5 unread")
+      const folderNodes = Array.from(
+        document.querySelectorAll('[aria-label*="Inbox" i], [title*="Inbox" i], [data-folder-name="inbox" i]')
+      );
+      for (const node of folderNodes) {
+        const label = `${node.getAttribute('aria-label') || ''} ${node.innerText || ''}`;
+        const m = label.match(/(\d[\d,]*)\s*unread/i) || label.match(/Inbox\s+(\d[\d,]*)\b/i);
+        if (m) {
+          const parsed = parseInt(m[1].replace(/,/g, ''), 10);
+          if (!Number.isNaN(parsed)) return parsed;
+        }
+      }
+
+      // 2. Check Outlook tab title: "(5) Mail - ..."
+      const titleMatch = title.match(/^\((\d[\d,]*)\)/) || title.match(/\((\d[\d,]*)\)\s*Mail/i);
+      if (titleMatch) {
+        const parsed = parseInt(titleMatch[1].replace(/,/g, ''), 10);
+        if (!Number.isNaN(parsed)) return parsed;
+      }
+    }
+
+    return unreadRowsCount;
+  }
+
   function checkIsSessionExpiredOrOffline() {
     if (!navigator.onLine) {
       return { ok: false, reason: 'Browser network is offline (No Internet Connection)' };
@@ -120,27 +167,6 @@
     return { ok: true, reason: '' };
   }
 
-  async function sendHeartbeatPing() {
-    try {
-      const provider = detectProvider();
-      const detectedEmail = detectLoggedInAccountEmail();
-      const health = checkIsSessionExpiredOrOffline();
-      await chrome.runtime.sendMessage({
-        type: 'MAILBOX_HEARTBEAT',
-        payload: {
-          provider,
-          detectedEmail,
-          online: health.ok,
-          errorReason: health.reason,
-          inboxRowCount: lastCandidateCount,
-          url: window.location.href,
-          title: document.title,
-          timestamp: Date.now()
-        }
-      });
-    } catch (_err) {}
-  }
-
   function isOwnExtensionElement(el) {
     if (!el || !el.closest) return false;
     return Boolean(
@@ -149,7 +175,6 @@
     );
   }
 
-  // Proven row selectors from v2.2 (excluding the reading pane so clicking an old email never triggers!)
   function collectCandidateElements(provider) {
     if (provider === 'Gmail') {
       return Array.from(
@@ -157,7 +182,6 @@
       ).filter(el => !isOwnExtensionElement(el));
     }
 
-    // Outlook Web (Office 365, Live, Cloud Microsoft) — all inbox row structures + live incoming toast alerts
     const selector = [
       'div[data-convid]',
       '[role="option"]',
@@ -169,7 +193,6 @@
 
     const rawEls = Array.from(document.querySelectorAll(selector)).filter(el => {
       if (isOwnExtensionElement(el)) return false;
-      // Exclude reading pane containers so clicking an email to read it never triggers
       if (el.closest('[role="region"][aria-label*="Reading Pane" i], #UniqueMessageBody, [aria-label*="Message body" i]')) {
         return false;
       }
@@ -177,7 +200,6 @@
       return txt.length >= 6;
     });
 
-    // Deduplicate nested elements (if both div[data-convid] and a child [role="option"] matched, keep the outer row)
     const deduped = [];
     for (const el of rawEls) {
       const hasParentInList = rawEls.some(other => other !== el && other.contains(el));
@@ -283,7 +305,6 @@
     };
   }
 
-  // Compute a content key for an email row (ignoring "unread" prefix or hover icons)
   function computeContentKey(provider, el, emailData) {
     const domId =
       el.getAttribute('data-convid') ||
@@ -349,6 +370,66 @@
     };
   }
 
+  // Gather Checker-Plus style unread count + top unread email summaries
+  function collectUnreadSummarySnapshot() {
+    const provider = detectProvider();
+    const elements = collectCandidateElements(provider);
+    lastCandidateCount = elements.length;
+
+    const unreadItems = [];
+    let unreadRowsInView = 0;
+
+    for (let i = 0; i < Math.min(elements.length, 30); i++) {
+      const el = elements[i];
+      const d = provider === 'Gmail' ? extractGmailRowData(el) : extractOutlookRowData(el);
+      if (d.isUnread) {
+        unreadRowsInView++;
+        if (unreadItems.length < 6) {
+          const { matched } = evaluateEmailMatch(d, currentSettings);
+          unreadItems.push({
+            sender: (d.sender || 'Sender').slice(0, 60),
+            subject: (d.subject || '(No Subject)').slice(0, 100),
+            snippet: (d.snippet || '').slice(0, 120),
+            provider,
+            isVibeMatch: matched
+          });
+        }
+      }
+    }
+
+    const totalUnread = extractExactUnreadCount(provider, unreadRowsInView);
+    return {
+      provider,
+      totalUnread,
+      unreadRowsInView,
+      unreadItems,
+      totalRows: elements.length
+    };
+  }
+
+  async function sendHeartbeatPing() {
+    try {
+      const detectedEmail = detectLoggedInAccountEmail();
+      const health = checkIsSessionExpiredOrOffline();
+      const snap = collectUnreadSummarySnapshot();
+      await chrome.runtime.sendMessage({
+        type: 'MAILBOX_HEARTBEAT',
+        payload: {
+          provider: snap.provider,
+          detectedEmail,
+          online: health.ok,
+          errorReason: health.reason,
+          inboxRowCount: snap.totalRows,
+          unreadCount: snap.totalUnread,
+          unreadEmails: snap.unreadItems,
+          url: window.location.href,
+          title: document.title,
+          timestamp: Date.now()
+        }
+      });
+    } catch (_err) {}
+  }
+
   function openMatchedEmailRow(element) {
     if (!element || !document.body.contains(element)) return false;
     try {
@@ -409,7 +490,6 @@
     }
   }
 
-  // Snapshot all existing rows on initial page load so opening/refreshing mail NEVER triggers an alarm!
   function captureBaselineSnapshot() {
     const provider = detectProvider();
     const elements = collectCandidateElements(provider);
@@ -417,9 +497,12 @@
     if (elements.length === 0) return false;
 
     const tempCounts = new Map();
+    let unreadRowsInView = 0;
+
     for (const el of elements) {
       seenDomElements.add(el);
       const emailData = provider === 'Gmail' ? extractGmailRowData(el) : extractOutlookRowData(el);
+      if (emailData.isUnread) unreadRowsInView++;
       const key = computeContentKey(provider, el, emailData);
       baselineRowKeys.add(key);
       tempCounts.set(key, (tempCounts.get(key) || 0) + 1);
@@ -431,6 +514,8 @@
         baselineKeyCounts.set(k, cnt);
       }
     }
+
+    lastDetectedUnreadCount = extractExactUnreadCount(provider, unreadRowsInView);
     return true;
   }
 
@@ -445,7 +530,6 @@
         await chrome.storage.local.set({ detectedAccountEmail: detectedEmail });
       }
 
-      // If baseline isn't ready yet, silently snapshot current inbox rows and wait until settled
       if (!isBaselineReady) {
         captureBaselineSnapshot();
         return;
@@ -455,12 +539,21 @@
       lastCandidateCount = elements.length;
       if (elements.length === 0) return;
 
-      // Count occurrences of each contentKey in this scan and check for brand-new matching rows at the top of the inbox!
+      // Checker Plus Unread Count Detection:
+      // Check if the total unread email count in the inbox just increased!
+      let unreadRowsInView = 0;
+      for (let j = 0; j < Math.min(elements.length, 25); j++) {
+        const d = provider === 'Gmail' ? extractGmailRowData(elements[j]) : extractOutlookRowData(elements[j]);
+        if (d.isUnread) unreadRowsInView++;
+      }
+      const currentUnreadCount = extractExactUnreadCount(provider, unreadRowsInView);
+      const unreadCountIncreased =
+        lastDetectedUnreadCount !== null && currentUnreadCount > lastDetectedUnreadCount;
+      lastDetectedUnreadCount = currentUnreadCount;
+
       const currentScanKeyCounts = new Map();
       let triggeredMatch = null;
 
-      // Inspect rows (only top 6 rows or [role="alert"] toasts can trigger a new-mail alarm;
-      // rows below index 5 are silently added to baseline so scrolling down never triggers on old emails!)
       for (let i = 0; i < elements.length; i++) {
         const el = elements[i];
         const emailData = provider === 'Gmail' ? extractGmailRowData(el) : extractOutlookRowData(el);
@@ -489,13 +582,13 @@
         const prevKnownCount = baselineKeyCounts.get(key) || 0;
         const isBrandNewKey = !baselineRowKeys.has(key);
         const isAdditionalCopyOfSameEmail = newCountForThisKey > prevKnownCount && !wasElementAlreadySeen;
+        // Also trigger if the inbox unread count just jumped up AND the very top row (i === 0 or i === 1) is unread and matches!
+        const isTopRowOnUnreadJump = unreadCountIncreased && i <= 1 && emailData.isUnread;
 
-        // If this row was neither a brand-new email key nor an additional newly arrived email with the same text, skip it!
-        if (!isBrandNewKey && !isAdditionalCopyOfSameEmail) {
+        if (!isBrandNewKey && !isAdditionalCopyOfSameEmail && !isTopRowOnUnreadJump) {
           continue;
         }
 
-        // Record into baseline immediately so it only fires ONCE
         baselineRowKeys.add(key);
         if (newCountForThisKey > prevKnownCount) {
           baselineKeyCounts.set(key, newCountForThisKey);
@@ -511,6 +604,9 @@
           };
         }
       }
+
+      // Send updated unread count to service worker so badge stays live like Checker Plus
+      sendHeartbeatPing();
 
       if (triggeredMatch && Date.now() - lastTriggerTimeMs > 5000) {
         lastTriggerTimeMs = Date.now();
@@ -774,8 +870,6 @@
         currentSettings = { ...DEFAULT_SETTINGS, ...stored.settings };
       }
 
-      // Establish baseline of existing inbox emails:
-      // Poll every 400ms until inbox rows appear, then snapshot for 2.5s before arming live alerts!
       const waitForInboxAndArm = () => {
         const foundAny = captureBaselineSnapshot();
         if (foundAny) {
@@ -817,7 +911,7 @@
       if (heartbeatIntervalId) clearInterval(heartbeatIntervalId);
       heartbeatIntervalId = setInterval(() => {
         sendHeartbeatPing();
-      }, 15000);
+      }, 10000);
 
       if (pollScanIntervalId) clearInterval(pollScanIntervalId);
       pollScanIntervalId = setInterval(() => {
@@ -854,7 +948,14 @@
     }
 
     if (message.type === 'PING_VIBE_CONTENT') {
-      sendResponse({ ok: true, inboxRowCount: lastCandidateCount, isBaselineReady });
+      const snap = collectUnreadSummarySnapshot();
+      sendResponse({
+        ok: true,
+        inboxRowCount: snap.totalRows,
+        unreadCount: snap.totalUnread,
+        unreadEmails: snap.unreadItems,
+        isBaselineReady
+      });
       return false;
     }
 
@@ -865,7 +966,8 @@
         } else {
           captureBaselineSnapshot();
         }
-        sendResponse({ ok: true });
+        const snap = collectUnreadSummarySnapshot();
+        sendResponse({ ok: true, unreadCount: snap.totalUnread, unreadEmails: snap.unreadItems });
       })();
       return true;
     }
