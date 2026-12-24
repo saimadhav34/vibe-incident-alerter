@@ -37,9 +37,13 @@ const elements = {
   enabledToggle: document.getElementById('enabledToggle'),
   quickBreakBtn: document.getElementById('quickBreakBtn'),
   livePulsePill: document.getElementById('livePulsePill'),
+  statUnreadCount: document.getElementById('statUnreadCount'),
   statTotalPages: document.getElementById('statTotalPages'),
   statAvgAck: document.getElementById('statAvgAck'),
   statHeartbeat: document.getElementById('statHeartbeat'),
+  unreadPreviewCount: document.getElementById('unreadPreviewCount'),
+  unreadEmailsList: document.getElementById('unreadEmailsList'),
+  checkMailNowBtn: document.getElementById('checkMailNowBtn'),
   connectionLostPanel: document.getElementById('connectionLostPanel'),
   connectionLostReason: document.getElementById('connectionLostReason'),
   reconnectNowBtn: document.getElementById('reconnectNowBtn'),
@@ -169,12 +173,70 @@ function formatSecondsAgo(timestampMs) {
   return `Heartbeat: ${Math.round(diffSec / 60)}m ago`;
 }
 
+function renderUnreadPreview(unreadCount, unreadEmails) {
+  const count = Number(unreadCount ?? 0);
+  if (elements.statUnreadCount) {
+    elements.statUnreadCount.textContent = String(count);
+  }
+  if (elements.unreadPreviewCount) {
+    elements.unreadPreviewCount.textContent = String(count);
+  }
+  if (!elements.unreadEmailsList) return;
+
+  elements.unreadEmailsList.textContent = '';
+  const list = Array.isArray(unreadEmails) ? unreadEmails : [];
+
+  if (list.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'history-empty';
+    empty.textContent = count > 0
+      ? `${count} unread email(s) in inbox — click to open mail tab.`
+      : 'Inbox Zero — 0 unread emails.';
+    elements.unreadEmailsList.appendChild(empty);
+    return;
+  }
+
+  for (const item of list.slice(0, 6)) {
+    const card = document.createElement('div');
+    card.className = `unread-item${item.isVibeMatch ? ' vibe-match' : ''}`;
+    card.title = 'Click to open mail tab';
+
+    const top = document.createElement('div');
+    top.className = 'unread-item-top';
+
+    const sender = document.createElement('span');
+    sender.className = 'unread-sender';
+    sender.textContent = item.sender || 'Sender';
+    top.appendChild(sender);
+
+    if (item.isVibeMatch) {
+      const tag = document.createElement('span');
+      tag.className = 'unread-vibe-tag';
+      tag.textContent = '🚨 VIBE MATCH';
+      top.appendChild(tag);
+    }
+
+    const subj = document.createElement('div');
+    subj.className = 'unread-subject';
+    subj.textContent = item.subject || '(No Subject)';
+
+    card.appendChild(top);
+    card.appendChild(subj);
+    card.addEventListener('click', async () => {
+      await chrome.runtime.sendMessage({ type: 'FOCUS_MAIL_TAB' });
+    });
+
+    elements.unreadEmailsList.appendChild(card);
+  }
+}
+
 async function refreshConnectionStatus() {
   try {
     const status = await chrome.runtime.sendMessage({ type: 'GET_CONNECTION_STATUS' });
     if (!status) return;
 
     elements.heartbeatTimeLabel.textContent = formatSecondsAgo(status.lastHeartbeatAt);
+    renderUnreadPreview(status.unreadCount, status.unreadEmails);
 
     if (status.connected) {
       elements.connectionLostPanel.classList.add('hidden');
@@ -186,7 +248,7 @@ async function refreshConnectionStatus() {
       }
 
       elements.connectionBadge.className = 'conn-badge conn-badge-ok';
-      elements.connectionBadge.textContent = `🟢 Connected (${status.openTabCount} tab${status.openTabCount > 1 ? 's' : ''})`;
+      elements.connectionBadge.textContent = `🟢 ${status.unreadCount ?? 0} Unread`;
       const acct = status.detectedAccountEmail || status.monitoredEmail;
       const rowInfo = status.inboxRowCount ? ` • ${status.inboxRowCount} rows armed` : '';
       elements.connectionSubtext.textContent = acct
@@ -555,6 +617,20 @@ function bindEvents() {
 
   elements.connectMailboxBtn.addEventListener('click', handleConnectMailbox);
   elements.reconnectNowBtn.addEventListener('click', handleConnectMailbox);
+
+  if (elements.checkMailNowBtn) {
+    elements.checkMailNowBtn.addEventListener('click', async () => {
+      elements.checkMailNowBtn.textContent = '⏳ Checking...';
+      const status = await chrome.runtime.sendMessage({ type: 'CHECK_MAIL_NOW' });
+      if (status) {
+        renderUnreadPreview(status.unreadCount, status.unreadEmails);
+      }
+      await refreshConnectionStatus();
+      setTimeout(() => {
+        elements.checkMailNowBtn.textContent = '🔄 Check Now';
+      }, 600);
+    });
+  }
 
   elements.addKeywordBtn.addEventListener('click', async () => {
     await addKeywordFromInput();
